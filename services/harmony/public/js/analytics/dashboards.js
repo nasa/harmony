@@ -996,6 +996,8 @@ async function save(asNew) {
   // changed while saving (those changes are still unsaved). If another dashboard is opened
   // meanwhile, the response is for one that isn't shown, so only the lists are updated.
   const { draft } = state;
+  // Which dashboard to save to, fixed before anything is waited for: another may be opened meanwhile
+  const targetId = inPlace ? state.current.id : null;
   const submitted = savedVersion();
   const submittedPanels = [...draft.panels];
   state.saving = true;
@@ -1017,9 +1019,11 @@ async function save(asNew) {
       for (const q of unshared) {
         state.queries.set(q.id, await api(`queries/${q.id}`, { shared: true }, 'PUT'));
       }
+      // Another dashboard was opened while sharing, discarding these changes: don't save them
+      if (state.draft !== draft) return false;
     }
     const saved = inPlace
-      ? await api(`dashboards/${state.current.id}`, body, 'PUT')
+      ? await api(`dashboards/${targetId}`, body, 'PUT')
       : await api('dashboards', body);
     if (state.draft !== draft) {
       await loadLists();

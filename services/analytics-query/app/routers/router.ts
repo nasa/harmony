@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from 'crypto';
 
+import { DuckDBConnection } from '@duckdb/node-api';
 import express, { NextFunction, Request, Response } from 'express';
 import { Logger } from 'winston';
 
@@ -103,7 +104,14 @@ export default function router(options: RouterOptions): express.Router {
   const { db, schemaCache, limits, validateTimeoutMs, sharedSecret, logger } = options;
   const result = express.Router();
 
-  const getSchema = (): Promise<SchemaInfo> => schemaCache.get(() => db.withConnection(loadSchema));
+  // The schema, from the cache or loaded on a connection of its own. signal stops waiting for one
+  // if the caller goes away.
+  const getSchema = (signal?: AbortSignal): Promise<SchemaInfo> => schemaCache.get(
+    () => db.withConnection(loadSchema, signal),
+  );
+  // The schema, from the cache or loaded on a connection a request already has, so the load counts
+  // towards the request's time limit and is stopped with it
+  const schemaOn = (conn: DuckDBConnection): Promise<SchemaInfo> => schemaCache.get(() => loadSchema(conn));
 
   result.get('/liveness', (_req, res) => {
     res.send('OK');
@@ -134,7 +142,7 @@ export default function router(options: RouterOptions): express.Router {
   result.get('/api/schema', async (_req, res, next) => {
     try {
       // With the limits a query can ask for, so the page can offer them
-      res.json({ ...(await getSchema()), limits: { maxRows: limits.maxRows } });
+      res.json({ ...(await getSchema(callerGone(res))), limits: { maxRows: limits.maxRows } });
     } catch (e) {
       next(e);
     }
@@ -146,11 +154,12 @@ export default function router(options: RouterOptions): express.Router {
     const signal = callerGone(res);
     try {
       const sql = requestSql(req.body);
-      const allowed = tableNames(await getSchema());
-      res.json(await db.withConnection(
-        (conn) => withDeadline(conn, validateTimeoutMs, () => validateSql(conn, sql, allowed), signal),
-        signal,
-      ));
+      // The time limit starts once the check has a connection (not while it waits for one), and
+      // covers loading the schema if it isn't cached
+      res.json(await db.withConnection((conn) => withDeadline(conn, validateTimeoutMs, async () => {
+        const allowed = tableNames(await schemaOn(conn));
+        return validateSql(conn, sql, allowed);
+      }, signal), signal));
     } catch (e) {
       if (e instanceof QueryTimeoutError) {
         // Reported like any other problem with the query, so the page shows it in the editor
@@ -176,11 +185,11 @@ export default function router(options: RouterOptions): express.Router {
       sql = requestSql(req.body);
       params = requestParams(req.body);
       const maxRows = requestLimit(req.body, limits.maxRows);
-      const allowed = tableNames(await getSchema());
-      // The time limit covers validating the query as well as running it, since preparing it can
-      // take a while too (e.g. loading Iceberg table metadata). It starts once the query has a
-      // connection, not while it waits for one.
+      // The time limit covers loading the schema (if it isn't cached) and validating the query as
+      // well as running it, since preparing it can take a while too (e.g. loading Iceberg table
+      // metadata). It starts once the query has a connection, not while it waits for one.
       const queryResult = await db.withConnection((conn) => withDeadline(conn, limits.timeoutMs, async (deadline) => {
+        const allowed = tableNames(await schemaOn(conn));
         // Validated on the same connection it runs on, every time - never trust an earlier check
         const validation = await validateSql(conn, sql, allowed);
         if (!validation.valid) {
