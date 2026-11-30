@@ -28,6 +28,11 @@ ANALYTICS_QUERY_MAX_WAITING=8
 # free slot (ANALYTICS_QUERY_MAX_CONCURRENT) isn't counted.
 ANALYTICS_QUERY_TIMEOUT_MS=60000
 
+# Checking a query (as the page does while it is typed) that takes longer than this is stopped,
+# and reported as a problem with the query. It is much shorter than the query time limit, since
+# checking a query doesn't run it.
+ANALYTICS_QUERY_VALIDATE_TIMEOUT_MS=10000
+
 # The most rows a query returns. Larger results are truncated (and flagged as truncated).
 ANALYTICS_QUERY_MAX_ROWS=10000
 

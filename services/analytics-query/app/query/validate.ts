@@ -41,6 +41,19 @@ export interface ValidationResult {
 // A node of the parse tree json_serialize_sql returns
 type ParseNode = { [key: string]: unknown };
 
+// The kinds of DuckDB error the query itself causes - its SQL, or a value it is given or computes -
+// which are for its author to fix. DuckDB only says which kind an error is in its message. Any other
+// kind (e.g. an IO, HTTP or credential error reading the Iceberg tables, or an internal error) is a
+// failure of the service, not of the query.
+const QUERY_ERROR_KINDS = /^(Parser|Binder|Catalog|Conversion|Invalid Input|Out of Range|Not implemented) Error: /;
+
+/**
+ * Whether a DuckDB error was caused by the query (see QUERY_ERROR_KINDS)
+ */
+export function isQueryError(e: unknown): boolean {
+  return QUERY_ERROR_KINDS.test(String((e as Error)?.message ?? ''));
+}
+
 const quoteLiteral = (value: string): string => `'${value.replace(/'/g, "''")}'`;
 
 /**
@@ -75,20 +88,47 @@ function withoutExcerpt(message: string): string {
 }
 
 /**
- * Walk a parse tree, calling visit on every node
+ * Walk a parse tree, calling visit on every node with the names of the CTEs in scope there, which
+ * is where a table name means the CTE rather than the table. This follows how DuckDB binds them:
+ * - a query's CTEs are in scope in the query (and its subqueries) and in the CTEs defined after
+ *   them - not in a subquery's enclosing query, so a CTE defined in a subquery doesn't hide a
+ *   table of the same name outside it
+ * - a CTE isn't in scope in its own definition, where its name means the table of that name -
+ *   except a recursive CTE's, in its recursive part
+ * A name DuckDB might also take as a CTE elsewhere (e.g. a forward reference) is treated as a
+ * table, so it is rejected unless it is a queryable one: this errs towards rejecting.
+ *
+ * @param node - the node
+ * @param scope - the lower-cased names of the CTEs in scope at the node
+ * @param visit - called on every node
  */
-function walk(node: unknown, visit: (n: ParseNode) => void): void {
+function walkInScope(node: unknown, scope: Set<string>, visit: (n: ParseNode, scope: Set<string>) => void): void {
   if (Array.isArray(node)) {
-    node.forEach((n) => walk(n, visit));
-  } else if (node && typeof node === 'object') {
-    visit(node as ParseNode);
-    Object.values(node).forEach((v) => walk(v, visit));
+    node.forEach((n) => walkInScope(n, scope, visit));
+    return;
+  }
+  if (!node || typeof node !== 'object') return;
+  const n = node as ParseNode;
+  // The CTEs this node defines, each in scope in the ones after it and in the node itself
+  let inner = scope;
+  const ctes = (n.cte_map as { map?: { key: unknown, value: unknown }[] } | undefined)?.map ?? [];
+  for (const { key, value } of ctes) {
+    walkInScope(value, inner, visit);
+    inner = new Set([...inner, String(key).toLowerCase()]);
+  }
+  visit(n, inner);
+  for (const [field, value] of Object.entries(n)) {
+    if (field === 'cte_map') continue;
+    // A recursive CTE refers to itself in its recursive part (the right of its UNION)
+    const recursive = n.type === 'RECURSIVE_CTE_NODE' && field === 'right' && typeof n.cte_name === 'string';
+    walkInScope(value, recursive ? new Set([...inner, (n.cte_name as string).toLowerCase()]) : inner, visit);
   }
 }
 
 /**
  * Check a parse tree against the policy: every table must be an allowed table in the analytics
- * schema or a CTE the query defines, and every function call must be allowed
+ * schema or a CTE in scope where it is used (see walkInScope), and every function call must be
+ * allowed
  *
  * @param ast - the parse tree
  * @param allowedTables - the names of the queryable tables
@@ -97,13 +137,7 @@ function walk(node: unknown, visit: (n: ParseNode) => void): void {
 function checkPolicy(ast: ParseNode, allowedTables: Set<string>): QueryProblem[] {
   const problems: QueryProblem[] = [];
 
-  const cteNames = new Set<string>();
-  walk(ast, (n) => {
-    const map = (n.cte_map as { map?: { key: unknown }[] } | undefined)?.map;
-    map?.forEach((entry) => cteNames.add(String(entry.key).toLowerCase()));
-  });
-
-  walk(ast, (n) => {
+  walkInScope(ast, new Set(), (n, cteNames) => {
     const position = typeof n.query_location === 'number' ? n.query_location : null;
     if ('class' in n) { // an expression
       if (n.class === 'FUNCTION' && DENIED_FUNCTIONS.has(String(n.function_name).toLowerCase())) {
@@ -221,6 +255,9 @@ export async function validateSql(conn: DuckDBConnection, sql: string, allowedTa
   try {
     prepared = await conn.prepare(sql);
   } catch (e) {
+    // Preparing reads the tables' metadata, which can fail (e.g. S3 can't be reached), or it can be
+    // interrupted. Neither is a problem with the query.
+    if (!isQueryError(e)) throw e;
     return invalid([{ message: withoutExcerpt(e.message), position: caretOffset(sql, e.message) }]);
   }
   try {

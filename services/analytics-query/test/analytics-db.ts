@@ -3,7 +3,7 @@ import { describe, it } from 'mocha';
 
 import { fixtureDb, TEST_DB_OPTIONS } from './helpers/db';
 import { AnalyticsDb } from '../app/query/analytics-db';
-import { BusyError, NotReadyError } from '../app/util/errors';
+import { BusyError, NotReadyError, RequestCancelledError } from '../app/util/errors';
 import log from '../app/util/log';
 
 /**
@@ -54,6 +54,24 @@ describe('AnalyticsDb', () => {
     await expect(db.withConnection(async () => {})).to.be.rejectedWith(BusyError);
     gate.resolve();
     await Promise.all([first, second]);
+    db.close();
+  });
+
+  it('takes a caller who goes away while waiting out of the queue', async () => {
+    const db = fixtureDb({ maxConcurrent: 1, maxWaiting: 1 });
+    const gate = deferred();
+    const first = db.withConnection(() => gate.promise);
+    const cancel = new AbortController();
+    let ran = false;
+    const waiting = db.withConnection(async () => { ran = true; }, cancel.signal);
+    cancel.abort();
+    await expect(waiting).to.be.rejectedWith(RequestCancelledError);
+    // Its place in the queue is free again, and it never runs
+    const next = db.withConnection(async () => 'next');
+    gate.resolve();
+    expect(await next).to.equal('next');
+    await first;
+    expect(ran).to.be.false;
     db.close();
   });
 

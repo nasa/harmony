@@ -67,11 +67,13 @@ that the user is an admin, then calls this service with a shared secret and the 
   and row limit), and Refresh reloads them first. Viewing a dashboard runs
   its panels' queries two at a time (this service's default concurrency). Dashboards are stored in
   the jobs database's `analytics_dashboards` table and served by the frontend at
-  `/admin/analytics/api/dashboards`, with the same access rules as saved queries. A panel whose
-  saved query has been deleted, or is another user's private query, says so, rather than
-  breaking the dashboard (the panel editor marks private queries, whose panels only their owner
-  can see). `?dashboard=<id>`
-  links to a dashboard.
+  `/admin/analytics/api/dashboards`, with the same change rules as saved queries. Every admin can
+  see every dashboard, so the queries its panels show must be shared: saving a dashboard that shows
+  any of your private queries asks to share them first (the API rejects a dashboard whose panels
+  show a private query). Making a query private that a dashboard shows asks first too, since its
+  panels there then only show for its owner. A panel whose saved query has been deleted (or made
+  private since) says so, rather than breaking the dashboard. `?dashboard=<id>` links to a
+  dashboard.
 - a chart of the results, saved with the query (`public/js/analytics/chart.js`), as columns
   (stacked for several series) or lines. Either several numeric columns are each a series, or one
   is split into a series per value of another column. Past eight series the smallest are combined
@@ -99,13 +101,23 @@ Every `/api` request needs `Authorization: Bearer $ANALYTICS_QUERY_SHARED_SECRET
 | Endpoint | Body | Returns |
 |---|---|---|
 | `GET /api/schema` | | `{ tables: [{ name, columns: [{ name, type }] }], warnings, loadedAt }`. Cached for `ANALYTICS_SCHEMA_CACHE_SECONDS`. `warnings` lists timestamp columns that aren't `TIMESTAMPTZ`. |
-| `POST /api/validate` | `{ sql }` | `{ valid, errors: [{ message, position }], columns, parameters }`, always with a 200. `position` is a character offset into `sql` (or null), for marking the error in an editor. |
+| `POST /api/validate` | `{ sql }` | `{ valid, errors: [{ message, position }], columns, parameters }`, always with a 200. `position` is a character offset into `sql` (or null), for marking the error in an editor. A check that takes longer than `ANALYTICS_QUERY_VALIDATE_TIMEOUT_MS` is stopped and reported as a problem with the query. |
 | `POST /api/query` | `{ sql, params?, limit? }` | `{ columns, rows, rowCount, truncated, durationMs }`. At most `limit` rows are returned (default and maximum `ANALYTICS_QUERY_MAX_ROWS`, which `/api/schema` reports as `limits.maxRows`), whether or not the query has a LIMIT. Reading stops at the limit, so the rest of the result is never read. `truncated` says there were more. Each row is an array in column order. Timestamps are ISO 8601 UTC strings. Integers and decimals that a JS number holds exactly are numbers, and others strings. |
 | `GET /liveness`, `GET /readiness` | | For Kubernetes. Not ready until the catalog is attached. |
 
 Errors are `{ code, message, errors }`. An invalid query or bad parameter gets a 400, a missing
 secret a 401, a query that takes longer than `ANALYTICS_QUERY_TIMEOUT_MS` to validate and run a 408, and a 503 means the catalog isn't
-attached yet or too many queries are already running or waiting.
+attached yet or too many queries are already running or waiting. A query that fails as it runs
+gets a 400 only if the failure is the query's own (a DuckDB parser, binder, catalog, conversion,
+invalid input, out of range or not implemented error). Anything else - e.g. an IO, HTTP or
+credential error reading the Iceberg tables - is a failure of the service: a 500, logged as an
+error. A query that runs out of memory is a 500 that says so.
+
+The page checks the query as it is typed, so a check can be overtaken by the next. It cancels the
+one it no longer needs, the harmony frontend cancels its request to this service, and this service
+then stops the check (interrupting DuckDB, or taking it out of the queue for a connection).
+Queries are stopped the same way if their caller goes away. Nothing is sent for a cancelled
+request; it is logged with the outcome `cancelled`.
 
 Queries can use named parameters (`$start`) and the values are bound, never put into the SQL. A
 value is a string, number, boolean, null, or a list of one of those. DuckDB casts it to the type it

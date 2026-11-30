@@ -140,6 +140,24 @@ describe('analytics query API', () => {
       await authorized(request(app).post('/api/query')).send({ sql: 'SELECT 1', params: [1] }).expect(400);
     });
 
+    it('stops a query whose caller goes away, freeing its slot', async () => {
+      const single = fixtureDb({ maxConcurrent: 1, maxWaiting: 1 });
+      const singleApp = createApp(single);
+      await single.init();
+      try {
+        const slow = 'SELECT count(*) FROM range(200000) a, range(200000) b WHERE (a.range * b.range) % 7 = 3';
+        // The client gives up after 200ms, closing the connection
+        await authorized(request(singleApp).post('/api/query')).send({ sql: slow }).timeout(200)
+          .then(() => expect.fail('the slow query should not have finished'), (e) => expect(e.timeout).to.equal(200));
+        // Without the slow query being stopped, this would wait for it (up to the query time limit)
+        const startMs = Date.now();
+        await authorized(request(singleApp).post('/api/query')).send({ sql: 'SELECT 1 AS n' }).expect(200);
+        expect(Date.now() - startMs).to.be.lessThan(3000);
+      } finally {
+        single.close();
+      }
+    });
+
     it('rejects a body that is not JSON', async () => {
       const { body } = await authorized(request(app).post('/api/query'))
         .set('Content-Type', 'application/json').send('{nope').expect(400);

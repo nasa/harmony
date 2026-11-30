@@ -2,7 +2,7 @@ import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
 import { Logger } from 'winston';
 
 import { CatalogSource, createLockedInstance, InstanceLimits, openConnection } from './catalog';
-import { BusyError, NotReadyError } from '../util/errors';
+import { BusyError, NotReadyError, RequestCancelledError } from '../util/errors';
 
 // How long to keep using an expired instance after failing to replace it before trying again, so
 // a catalog that is down isn't retried on every request
@@ -159,9 +159,12 @@ export class AnalyticsDb {
   /**
    * Wait for a free slot
    *
+   * @param signal - aborted if the caller goes away, which takes it out of the queue
    * @throws BusyError if too many callers are already waiting
+   * @throws RequestCancelledError if the caller goes away first
    */
-  private async acquire(): Promise<void> {
+  private async acquire(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new RequestCancelledError();
     if (this.active < this.options.maxConcurrent) {
       this.active += 1;
       return;
@@ -170,7 +173,16 @@ export class AnalyticsDb {
       throw new BusyError();
     }
     // release() hands its slot straight to the next waiter, so `active` is unchanged
-    await new Promise<void>((resolve) => this.waiters.push(resolve));
+    await new Promise<void>((resolve, reject) => {
+      const waiter = (): void => resolve();
+      this.waiters.push(waiter);
+      signal?.addEventListener('abort', () => {
+        const index = this.waiters.indexOf(waiter);
+        if (index === -1) return; // it already has a slot, so its work stops through withDeadline
+        this.waiters.splice(index, 1);
+        reject(new RequestCancelledError());
+      }, { once: true });
+    });
   }
 
   private release(): void {
@@ -187,12 +199,15 @@ export class AnalyticsDb {
    * afterwards.
    *
    * @param fn - the function
+   * @param signal - aborted if the caller goes away; while it is still waiting for a slot, it stops
+   *   waiting (to stop fn once it is running, pass the signal to withDeadline too)
    * @returns what the function returns
    * @throws BusyError if too many queries are running or waiting
    * @throws NotReadyError if the instance can't be set up
+   * @throws RequestCancelledError if the caller goes away before it gets a slot
    */
-  async withConnection<T>(fn: (conn: DuckDBConnection) => Promise<T>): Promise<T> {
-    await this.acquire();
+  async withConnection<T>(fn: (conn: DuckDBConnection) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    await this.acquire(signal);
     try {
       let tracked: TrackedInstance;
       try {

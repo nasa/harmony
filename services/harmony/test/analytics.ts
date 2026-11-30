@@ -31,17 +31,27 @@ interface StubCall {
  * Starts a stand-in for the analytics query service that records each request and answers with
  * the given status and body
  *
- * @returns the server, the calls it received, and a way to set its next response
+ * @returns the server, the calls it received, a way to set its next response, and a way to have it
+ *   not answer at all, recording the paths of the requests the caller abandons
  */
 async function startStubService(): Promise<{
   server: http.Server, url: string, calls: StubCall[], respond: (status: number, body: object) => void,
+  hold: (holding: boolean) => void, abandoned: string[],
 }> {
   const calls: StubCall[] = [];
+  const abandoned: string[] = [];
   let response = { status: 200, body: {} };
+  let holding = false;
   const app = express();
   app.use(express.json());
   app.all('/api/:endpoint', (req, res) => {
     calls.push({ method: req.method, path: req.path, headers: req.headers, body: req.body });
+    if (holding) {
+      res.on('close', () => {
+        if (!res.writableFinished) abandoned.push(req.path);
+      });
+      return;
+    }
     res.status(response.status).json(response.body);
   });
   const server = await new Promise<http.Server>((resolve) => {
@@ -50,6 +60,7 @@ async function startStubService(): Promise<{
   const { port } = server.address() as AddressInfo;
   return {
     server, url: `http://127.0.0.1:${port}`, calls, respond: (status, body): void => { response = { status, body }; },
+    hold: (h): void => { holding = h; }, abandoned,
   };
 }
 
@@ -134,6 +145,22 @@ describe('/admin/analytics', function () {
       const res = await postApi(this.frontend, 'query', { sql: 'DELETE FROM jobs' });
       expect(res.status).to.equal(400);
       expect(res.body).to.eql(error);
+    });
+
+    it('cancels its request to the service when the page cancels its own', async function () {
+      stub.hold(true);
+      try {
+        await postApi(this.frontend, 'validate', { sql: 'SELECT 1' }).timeout(300)
+          .then(() => expect.fail('the stub should not have answered'), (e) => expect(e.timeout).to.equal(300));
+        // The proxy closes its request to the service as soon as the page's request closes
+        const deadline = Date.now() + 2000;
+        while (!stub.abandoned.includes('/api/validate') && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        expect(stub.abandoned).to.include('/api/validate');
+      } finally {
+        stub.hold(false);
+      }
     });
 
     it('rejects an endpoint the service does not have', async function () {

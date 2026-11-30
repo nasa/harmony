@@ -616,6 +616,29 @@ async function openQuery(id, editor, askFirst = true) {
 }
 
 /**
+ * Asks before making a shared query private if dashboards show it, since everyone can see
+ * dashboards but only its owner could then see its panels on them
+ *
+ * @param {object} query - the saved query
+ * @returns {Promise<boolean>} whether to go ahead
+ */
+async function okToMakePrivate(query) {
+  let dashboards;
+  try {
+    ({ dashboards } = await api('dashboards'));
+  } catch {
+    // Can't tell, so don't hold the change up
+    return true;
+  }
+  const showing = dashboards.filter((d) => d.panels.some((p) => p.queryId === query.id));
+  if (showing.length === 0) return true;
+  const names = showing.map((d) => `"${d.name}"`).join(', ');
+  return confirmAction(`This query is on ${showing.length === 1 ? 'the dashboard' : 'the dashboards'} ${names}. `
+    + 'Made private, its panels there will only show for its owner - everyone else will see them as unavailable. '
+    + 'Make it private anyway?', 'Make it private');
+}
+
+/**
  * Saves the query, with the parameter values entered as its defaults
  *
  * @param {object} editor - the editor
@@ -640,6 +663,7 @@ async function save(editor, asNew) {
   }
   const body = { ...details, chart: state.chart, parameters, rowLimit: limit };
   const inPlace = state.current && canChange(state.current) && !asNew;
+  if (inPlace && state.current.shared && !details.shared && !(await okToMakePrivate(state.current))) return;
   // If another query is opened before this is saved, the response is not for what is shown
   const { selection } = state;
   try {
@@ -693,11 +717,19 @@ function init() {
   // Earlier versions remembered whatever was in the editor, including saved queries
   forget('query');
   const linkedId = new URLSearchParams(window.location.search).get('query');
+  // Cancels the editor's check of the query that is still running, if any
+  let validating = null;
   const editor = createEditor({
     parent: $('editor'),
     doc: linkedId ? '' : (remembered(DRAFT_KEY) ?? ''),
     example: EXAMPLE_QUERY,
-    validate: (text) => api('validate', { sql: text }),
+    // Only the latest check matters, so one still running when the next starts is cancelled,
+    // which also stops it in the analytics query service rather than leaving it queued there
+    validate: (text) => {
+      validating?.abort();
+      validating = new AbortController();
+      return api('validate', { sql: text }, 'POST', validating.signal);
+    },
     onValidated: (result, text) => onValidated(result, text, editor),
     onRun: () => void run(editor),
     onChange: (text) => {

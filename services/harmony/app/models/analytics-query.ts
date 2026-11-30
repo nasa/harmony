@@ -266,6 +266,19 @@ export async function getAnalyticsQueryById(tx: Transaction, id: number): Promis
 }
 
 /**
+ * Get which of some saved queries are private (not shared)
+ *
+ * @param tx - The database transaction
+ * @param ids - The queries' ids
+ * @returns the ids of those that are private (ids with no query are left out)
+ */
+export async function privateQueryIds(tx: Transaction, ids: number[]): Promise<number[]> {
+  if (ids.length === 0) return [];
+  const rows = await tx(AnalyticsQuery.table).select('id').whereIn('id', ids).where({ shared: false });
+  return rows.map((row) => Number(row.id));
+}
+
+/**
  * Whether a user already has a saved query with a name
  *
  * @param tx - The database transaction

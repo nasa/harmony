@@ -2,10 +2,11 @@ import { Response } from 'express';
 
 import { sendError } from './analytics';
 import AnalyticsDashboard, {
-  dashboardNameIsTaken, deleteAnalyticsDashboard, getAnalyticsDashboardById, getAnalyticsDashboards,
+  dashboardNameIsTaken, DashboardPanel, deleteAnalyticsDashboard, getAnalyticsDashboardById, getAnalyticsDashboards,
 } from '../models/analytics-dashboard';
+import { parseJson, privateQueryIds } from '../models/analytics-query';
 import HarmonyRequest from '../models/harmony-request';
-import db from '../util/db';
+import db, { Transaction } from '../util/db';
 import harmonyVersion from '../util/version';
 
 //
@@ -72,6 +73,23 @@ function applyBody(dashboard: AnalyticsDashboard, body: { [key: string]: unknown
 }
 
 /**
+ * Get the problems with a dashboard's panels' queries: every user of the page can see every
+ * dashboard, so its panels' queries must be shared too (the page offers to share them). A panel
+ * whose query has been deleted is allowed - it says so.
+ *
+ * @param tx - The database transaction
+ * @param dashboard - The dashboard
+ * @returns a problem for each panel whose query is private
+ */
+async function privateQueryProblems(tx: Transaction, dashboard: AnalyticsDashboard): Promise<string[]> {
+  const panels = parseJson<DashboardPanel[]>(dashboard.panels) ?? [];
+  const unshared = new Set(await privateQueryIds(tx, [...new Set(panels.map((p) => p.queryId))]));
+  return panels.flatMap((p, i) => (unshared.has(p.queryId)
+    ? [`panel ${i + 1}: saved query ${p.queryId} is private, and every user of this page can see dashboards - share it first`]
+    : []));
+}
+
+/**
  * Express.js handler that lists the dashboards
  */
 export async function listAnalyticsDashboards(req: HarmonyRequest, res: Response): Promise<void> {
@@ -102,13 +120,19 @@ export async function createAnalyticsDashboard(req: HarmonyRequest, res: Respons
     return;
   }
   // Responds only once the transaction has committed, so a failed commit isn't reported as saved
-  const saved = await db.transaction(async (tx) => {
-    if (await dashboardNameIsTaken(tx, req.user, dashboard.name)) return false;
+  const outcome = await db.transaction(async (tx) => {
+    if (await dashboardNameIsTaken(tx, req.user, dashboard.name)) return 'taken';
+    const privateProblems = await privateQueryProblems(tx, dashboard);
+    if (privateProblems.length > 0) return privateProblems;
     await dashboard.save(tx);
-    return true;
+    return 'saved';
   });
-  if (!saved) {
+  if (outcome === 'taken') {
     sendError(res, 409, `You already have a dashboard named "${dashboard.name}"`);
+    return;
+  }
+  if (Array.isArray(outcome)) {
+    sendError(res, 400, 'The dashboard could not be saved', outcome);
     return;
   }
   req.context.logger.info(`User ${req.user} saved analytics dashboard ${dashboard.id} "${dashboard.name}"`);
@@ -140,13 +164,22 @@ export async function updateAnalyticsDashboard(req: HarmonyRequest, res: Respons
   for (const field of ['name', 'description', 'panels', 'parameters']) {
     if ((req.body ?? {})[field] !== undefined) fields[field] = dashboard[field];
   }
-  const saved = await db.transaction(async (tx) => {
-    if (await dashboardNameIsTaken(tx, dashboard.username, dashboard.name, dashboard.id)) return false;
+  const outcome = await db.transaction(async (tx) => {
+    if (await dashboardNameIsTaken(tx, dashboard.username, dashboard.name, dashboard.id)) return 'taken';
+    // Only the panels being saved are checked, so a change that leaves them alone is allowed
+    if (fields.panels !== undefined) {
+      const privateProblems = await privateQueryProblems(tx, dashboard);
+      if (privateProblems.length > 0) return privateProblems;
+    }
     await dashboard.save(tx, fields);
-    return true;
+    return 'saved';
   });
-  if (!saved) {
+  if (outcome === 'taken') {
     sendError(res, 409, `${dashboard.username} already has a dashboard named "${dashboard.name}"`);
+    return;
+  }
+  if (Array.isArray(outcome)) {
+    sendError(res, 400, 'The dashboard could not be saved', outcome);
     return;
   }
   req.context.logger.info(`User ${req.user} updated analytics dashboard ${dashboard.id} "${dashboard.name}"`);
