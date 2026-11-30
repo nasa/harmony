@@ -45,7 +45,9 @@ export async function api(endpoint, body, method = body === undefined ? 'GET' : 
   let data = {};
   try {
     data = await response.json();
-  } catch {
+  } catch (e) {
+    // Cancelled while the body was being read: not a response to use
+    if (e.name === 'AbortError') throw e;
     // not JSON - reported by status below
   }
   if (!response.ok) {

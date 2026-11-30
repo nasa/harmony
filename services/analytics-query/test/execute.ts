@@ -120,6 +120,16 @@ describe('executeQuery', () => {
       expect(Date.now() - startMs).to.be.lessThan(3000);
     });
 
+    it('does not start the work for a caller that has already gone', async () => {
+      const cancel = new AbortController();
+      cancel.abort();
+      let started = false;
+      await expect(db().withConnection((conn) => withDeadline(conn, 10_000, async () => {
+        started = true;
+      }, cancel.signal))).to.be.rejectedWith(RequestCancelledError);
+      expect(started).to.be.false;
+    });
+
     it('interrupts a query that runs past the time limit', async () => {
       const startMs = Date.now();
       await expect(run('SELECT count(*) FROM range(200000) a, range(200000) b WHERE (a.range * b.range) % 7 = 3',

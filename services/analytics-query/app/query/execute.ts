@@ -289,6 +289,8 @@ export async function withDeadline<T>(conn: DuckDBConnection, timeoutMs: number,
   fn: (deadline: Deadline) => Promise<T>, signal?: AbortSignal): Promise<T> {
   const deadline = new Deadline(conn, timeoutMs, signal);
   try {
+    // A caller that has already gone interrupted nothing (nothing was running yet), so don't start
+    deadline.check();
     return await fn(deadline);
   } catch (e) {
     // An interrupted query fails with DuckDB's own error, whichever step it was in

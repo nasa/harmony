@@ -663,12 +663,18 @@ async function save(editor, asNew) {
   }
   const body = { ...details, chart: state.chart, parameters, rowLimit: limit };
   const inPlace = state.current && canChange(state.current) && !asNew;
-  if (inPlace && state.current.shared && !details.shared && !(await okToMakePrivate(state.current))) return;
-  // If another query is opened before this is saved, the response is not for what is shown
+  // Which query this saves, fixed before anything is waited for. If another is opened before it
+  // is saved, the response is not for what is shown.
+  const targetId = inPlace ? state.current.id : null;
   const { selection } = state;
+  if (inPlace && state.current.shared && !details.shared) {
+    const ok = await okToMakePrivate(state.current);
+    // Another query was opened while checking, so these details are no longer what is shown
+    if (!ok || state.selection !== selection) return;
+  }
   try {
     const saved = inPlace
-      ? await api(`queries/${state.current.id}`, body, 'PUT')
+      ? await api(`queries/${targetId}`, body, 'PUT')
       : await api('queries', body);
     if (state.selection === selection) {
       state.current = saved;
