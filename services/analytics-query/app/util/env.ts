@@ -47,6 +47,10 @@ class AnalyticsQueryHarmonyEnv extends HarmonyEnv {
 
   @IsInt()
   @Min(1)
+  analyticsQueryValidateTimeoutMs: number;
+
+  @IsInt()
+  @Min(1)
   analyticsQueryMaxRows: number;
 
   @IsInt()

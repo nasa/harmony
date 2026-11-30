@@ -23,18 +23,21 @@ export class ApiError extends Error {
  * @param {string} endpoint - e.g. schema, validate, query, queries/12 or dashboards
  * @param {object} [body] - the JSON body, which makes the request a POST unless method says otherwise
  * @param {string} [method] - the HTTP method, if not GET (no body) or POST (a body)
+ * @param {AbortSignal} [signal] - cancels the request
  * @returns {Promise<object|null>} the response, or null if there was none
  * @throws {ApiError} if the request fails
+ * @throws {DOMException} an AbortError if it is cancelled
  */
-export async function api(endpoint, body, method = body === undefined ? 'GET' : 'POST') {
+export async function api(endpoint, body, method = body === undefined ? 'GET' : 'POST', signal = undefined) {
   let response;
   try {
     const headers = { Accept: 'application/json' };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     response = await fetch(`${API}/${endpoint}`, {
-      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal,
     });
-  } catch {
+  } catch (e) {
+    if (e.name === 'AbortError') throw e;
     // e.g. an expired session redirecting the request to the Earthdata Login page
     throw new ApiError('Could not reach Harmony. If your session has expired, reload the page to log in again.', 0);
   }

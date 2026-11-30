@@ -7,7 +7,9 @@ import { AnalyticsDb } from '../query/analytics-db';
 import { executeQuery, ParameterValue, QueryLimits, withDeadline } from '../query/execute';
 import { loadSchema, SchemaCache, SchemaInfo, tableNames } from '../query/schema';
 import { validateSql } from '../query/validate';
-import { HttpError, RequestValidationError, UnauthorizedError } from '../util/errors';
+import {
+  HttpError, QueryTimeoutError, RequestCancelledError, RequestValidationError, UnauthorizedError,
+} from '../util/errors';
 
 // The header the harmony frontend puts the (already authorized) user's username in, for the audit log
 export const USER_HEADER = 'x-harmony-user';
@@ -16,8 +18,25 @@ export interface RouterOptions {
   db: AnalyticsDb;
   schemaCache: SchemaCache;
   limits: QueryLimits;
+  // The time limit for checking a query on its own (POST /api/validate)
+  validateTimeoutMs: number;
   sharedSecret: string;
   logger: Logger;
+}
+
+/**
+ * Get a signal that is aborted if the caller goes away before it is answered, e.g. the harmony
+ * frontend cancelling a check the page no longer needs, so the work for it can stop
+ *
+ * @param res - the response
+ * @returns the signal
+ */
+function callerGone(res: Response): AbortSignal {
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableFinished) controller.abort();
+  });
+  return controller.signal;
 }
 
 /**
@@ -81,7 +100,7 @@ function requestLimit(body: unknown, maxRows: number): number {
  * @returns Router configured with service routes.
  */
 export default function router(options: RouterOptions): express.Router {
-  const { db, schemaCache, limits, sharedSecret, logger } = options;
+  const { db, schemaCache, limits, validateTimeoutMs, sharedSecret, logger } = options;
   const result = express.Router();
 
   const getSchema = (): Promise<SchemaInfo> => schemaCache.get(() => db.withConnection(loadSchema));
@@ -121,19 +140,36 @@ export default function router(options: RouterOptions): express.Router {
     }
   });
 
+  // The page checks the query as it is typed, so a check can be overtaken by the next one before
+  // it is done: the frontend then cancels it, which stops it here (or takes it out of the queue).
   result.post('/api/validate', async (req, res, next) => {
+    const signal = callerGone(res);
     try {
       const sql = requestSql(req.body);
       const allowed = tableNames(await getSchema());
-      res.json(await db.withConnection((conn) => validateSql(conn, sql, allowed)));
+      res.json(await db.withConnection(
+        (conn) => withDeadline(conn, validateTimeoutMs, () => validateSql(conn, sql, allowed), signal),
+        signal,
+      ));
     } catch (e) {
-      next(e);
+      if (e instanceof QueryTimeoutError) {
+        // Reported like any other problem with the query, so the page shows it in the editor
+        res.json({
+          valid: false,
+          errors: [{ message: `Checking the query took longer than ${validateTimeoutMs / 1000} seconds`, position: null }],
+          columns: [],
+          parameters: [],
+        });
+      } else {
+        next(e);
+      }
     }
   });
 
   result.post('/api/query', async (req, res, next) => {
     const user = req.get(USER_HEADER);
     const startMs = Date.now();
+    const signal = callerGone(res);
     let sql: string;
     let params: Record<string, ParameterValue>;
     try {
@@ -152,14 +188,15 @@ export default function router(options: RouterOptions): express.Router {
         }
         // The query runs without a LIMIT of its own being needed: reading stops at the limit
         return executeQuery(conn, sql, params, { ...limits, maxRows }, deadline);
-      }));
+      }, signal), signal);
       logger.info(`Analytics query by ${user}: success`, {
         user, sql, params, limit: req.body?.limit, outcome: 'success', rowCount: queryResult.rowCount,
         truncated: queryResult.truncated, durationMs: Date.now() - startMs,
       });
       res.json(queryResult);
     } catch (e) {
-      const outcome = e instanceof HttpError && e.status < 500 ? 'rejected' : 'error';
+      let outcome = e instanceof HttpError && e.status < 500 ? 'rejected' : 'error';
+      if (e instanceof RequestCancelledError) outcome = 'cancelled';
       logger.info(`Analytics query by ${user}: ${outcome} (${e.message})`, {
         user, sql, params, outcome, error: e.message, durationMs: Date.now() - startMs,
       });
@@ -170,7 +207,9 @@ export default function router(options: RouterOptions): express.Router {
   // Errors are reported as JSON. Anything that isn't an HttpError is unexpected, so its details are
   // logged rather than returned.
   result.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-    if (err instanceof HttpError) {
+    if (err instanceof RequestCancelledError) {
+      res.end(); // the caller has gone, so there is no one to tell
+    } else if (err instanceof HttpError) {
       res.status(err.status).json({ code: err.status, message: err.message, errors: err.errors });
     } else if ((err as { type?: string }).type === 'entity.parse.failed') {
       res.status(400).json({ code: 400, message: 'The request body is not valid JSON', errors: [] });

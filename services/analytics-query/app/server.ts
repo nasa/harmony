@@ -56,6 +56,7 @@ export function createApp(db: AnalyticsDb): express.Express {
     db,
     schemaCache,
     limits: { maxRows: env.analyticsQueryMaxRows, timeoutMs: env.analyticsQueryTimeoutMs },
+    validateTimeoutMs: env.analyticsQueryValidateTimeoutMs,
     sharedSecret: env.analyticsQuerySharedSecret,
     logger: log,
   }));

@@ -54,6 +54,12 @@ export async function proxyAnalyticsApi(req: HarmonyRequest, res: Response, next
     return;
   }
 
+  // If the page cancels its request (e.g. a check of a query it has since changed) the request to
+  // the service is cancelled too, which stops the work for it there
+  const cancel = new AbortController();
+  res.on('close', () => {
+    if (!res.writableFinished) cancel.abort();
+  });
   try {
     const response = await axios.request({
       method: req.method,
@@ -64,12 +70,16 @@ export async function proxyAnalyticsApi(req: HarmonyRequest, res: Response, next
       },
       data: req.method === 'POST' ? req.body : undefined,
       timeout: env.analyticsQueryRequestTimeoutMs,
+      signal: cancel.signal,
       // Pass the service's errors (e.g. a 400 for an invalid query) through rather than throwing
       validateStatus: () => true,
     });
     res.status(response.status).json(response.data);
   } catch (e) {
-    if (axios.isAxiosError(e)) {
+    if (axios.isCancel(e)) {
+      // The page went away, so there is no one to answer
+      res.end();
+    } else if (axios.isAxiosError(e)) {
       // The service couldn't be reached, or took too long
       req.context.logger.error(`Could not reach the analytics query service at ${env.analyticsQueryUrl}: ${e.message}`);
       const message = e.code === 'ECONNABORTED'

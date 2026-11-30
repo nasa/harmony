@@ -125,7 +125,9 @@ export function createEditor({ parent, doc, example, validate, onValidated, onRu
     try {
       result = await validate(text);
     } catch {
-      onValidated(null, text);
+      // A check that failed, or was cancelled, for a query that has since changed says nothing
+      // about the query now
+      if (view.state.doc.toString() === text) onValidated(null, text);
       return [];
     }
     // The query may have changed while it was being checked

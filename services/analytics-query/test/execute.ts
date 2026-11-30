@@ -3,8 +3,8 @@ import { describe, it } from 'mocha';
 
 import { hookFixtureDb } from './helpers/db';
 import { JOB_COUNT } from './helpers/fixture';
-import { executeQuery, ParameterValue, QueryLimits, QueryResult } from '../app/query/execute';
-import { QueryTimeoutError, RequestValidationError } from '../app/util/errors';
+import { executeQuery, ParameterValue, QueryLimits, QueryResult, withDeadline } from '../app/query/execute';
+import { HttpError, QueryTimeoutError, RequestCancelledError, RequestValidationError } from '../app/util/errors';
 
 const LIMITS: QueryLimits = { maxRows: 1000, timeoutMs: 10_000 };
 
@@ -73,6 +73,20 @@ describe('executeQuery', () => {
         .to.be.rejectedWith(RequestValidationError);
     });
 
+    it('reports errors the query causes as it runs as validation errors', async () => {
+      await expect(run('SELECT 2147483647::INTEGER + 1::INTEGER')).to.be.rejectedWith(RequestValidationError, /Overflow/);
+      await expect(run('SELECT error(\'boom\')')).to.be.rejectedWith(RequestValidationError, /boom/);
+    });
+
+    it('does not report a failure the query did not cause as a validation error', async () => {
+      // On the locked-down connection reading a file fails as the service would reading S3: with
+      // an error that isn't one of the query's own kinds. (The validator would reject this query
+      // first; executeQuery itself doesn't check.)
+      const failure = await run('SELECT * FROM read_text(\'/etc/hostname\')').catch((e) => e);
+      expect(failure).to.be.an('error');
+      expect(failure).not.to.be.instanceOf(HttpError);
+    });
+
     it('reports a value DuckDB cannot convert as a validation error', async () => {
       await expect(run('SELECT count(*) FROM jobs WHERE created_at >= $start', { start: 'not a date' }))
         .to.be.rejectedWith(RequestValidationError, /invalid timestamp/);
@@ -94,6 +108,16 @@ describe('executeQuery', () => {
       const result = await run('SELECT * FROM range(100)', {}, { maxRows: 100, timeoutMs: 10_000 });
       expect(result.truncated).to.be.false;
       expect(result.rowCount).to.equal(100);
+    });
+
+    it('interrupts a query when the caller goes away', async () => {
+      const cancel = new AbortController();
+      setTimeout(() => cancel.abort(), 200);
+      const startMs = Date.now();
+      await expect(db().withConnection((conn) => withDeadline(conn, 10_000, (deadline) => executeQuery(conn,
+        'SELECT count(*) FROM range(200000) a, range(200000) b WHERE (a.range * b.range) % 7 = 3', {}, LIMITS,
+        deadline), cancel.signal))).to.be.rejectedWith(RequestCancelledError);
+      expect(Date.now() - startMs).to.be.lessThan(3000);
     });
 
     it('interrupts a query that runs past the time limit', async () => {

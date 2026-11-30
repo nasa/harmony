@@ -14,6 +14,11 @@ const ACCEPTED = [
   'SELECT STATUS, Job_ID FROM jobs LIMIT 1',
   'WITH failed AS (SELECT * FROM jobs WHERE status = \'failed\') SELECT count(*) FROM failed',
   'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT * FROM n',
+  // CTEs used in scope: by a later CTE, in a set operation, in a subquery, and within a subquery
+  'WITH a AS (SELECT id FROM jobs), b AS (SELECT * FROM a) SELECT * FROM b UNION ALL SELECT * FROM a',
+  'WITH f AS (SELECT job_id FROM jobs WHERE status = \'failed\') SELECT count(*) FROM work_items WHERE job_id IN (SELECT job_id FROM f)',
+  'SELECT * FROM (WITH f AS (SELECT id FROM jobs) SELECT * FROM f) t',
+  'WITH f AS (SELECT id FROM jobs) SELECT * FROM (WITH g AS (SELECT * FROM f) SELECT * FROM g) t',
   'SELECT j.job_id, avg(w.duration) FROM jobs j JOIN work_items w USING (job_id) GROUP BY 1 ORDER BY 2 DESC LIMIT 10',
   'SELECT * FROM jobs WHERE status = $status AND created_at >= $start',
   'SELECT * FROM jobs WHERE id IN (SELECT unnest($ids::BIGINT[]))',
@@ -61,6 +66,13 @@ const REJECTED = [
   'SELECT * FROM other.iceberg.jobs',
   'SELECT * FROM catalog.jobs',
   'WITH jobs AS (SELECT * FROM read_text(\'/etc/passwd\')) SELECT * FROM jobs',
+  // A CTE's name outside its scope is the table of that name: in an enclosing query, in an
+  // earlier CTE, in its own (non-recursive) definition, and in a recursive CTE's anchor
+  'SELECT * FROM (WITH duckdb_databases AS (SELECT 1 AS x) SELECT * FROM duckdb_databases) a, duckdb_databases',
+  'SELECT * FROM duckdb_settings WHERE EXISTS (WITH duckdb_settings AS (SELECT 1) SELECT * FROM duckdb_settings)',
+  'WITH duckdb_databases AS (SELECT * FROM duckdb_databases) SELECT * FROM duckdb_databases',
+  'WITH a AS (SELECT * FROM duckdb_databases), duckdb_databases AS (SELECT 1) SELECT * FROM a',
+  'WITH RECURSIVE duckdb_databases AS (SELECT database_name FROM duckdb_databases UNION ALL SELECT database_name FROM duckdb_databases WHERE false) SELECT * FROM duckdb_databases',
   'SELECT * FROM jobs, LATERAL (SELECT * FROM read_blob(\'/etc/hosts\'))',
   'SELECT * FROM iceberg_scan(\'s3://some-other-bucket/table\')',
   // The Iceberg catalog looks table names up case-sensitively
@@ -95,6 +107,14 @@ describe('validateSql', () => {
       expect(result.errors.length).to.be.greaterThan(0);
     });
   }
+
+  it('treats a CTE\'s name outside its scope as the table of that name', async () => {
+    const sql = 'SELECT * FROM (WITH duckdb_databases AS (SELECT 1 AS x) SELECT * FROM duckdb_databases) a, duckdb_databases';
+    const result = await validate(sql);
+    expect(result.errors).to.eql([{ message: 'Table duckdb_databases is not queryable', position: sql.lastIndexOf('duckdb_databases') }]);
+    const own = await validate('WITH duckdb_databases AS (SELECT * FROM duckdb_databases) SELECT * FROM duckdb_databases');
+    expect(own.errors.map((e) => e.message)).to.eql(['Table duckdb_databases is not queryable']);
+  });
 
   it('rejects a query longer than the limit', async () => {
     const result = await validate(`SELECT 1 ${'-'.repeat(MAX_SQL_LENGTH)}`);

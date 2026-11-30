@@ -7,7 +7,8 @@ source "services/harmony/env-defaults"
 source ".env"
 
 . ./bin/create-k8s-config-maps-and-secrets
-kubectl rollout restart deployment harmony -n harmony
+# Stop if harmony can't be restarted, with kubectl's exit status
+kubectl rollout restart deployment harmony -n harmony || exit $?
 # The analytics query service reads analytics-query-env and analytics-query-secrets (its shared
 # secret, which harmony must match), so restart it too, if it is deployed (it isn't with LOCAL_DEV=true)
 if check=$(kubectl get deployment harmony-analytics-query -n harmony 2>&1); then

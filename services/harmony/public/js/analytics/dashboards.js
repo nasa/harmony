@@ -711,8 +711,8 @@ function renderPanelEditor() {
       td.append(...children);
       return td;
     };
-    // A private query's panel shows only for its owner, so the dashboard's other users can't see it
-    const queryOptions = queries.map((q) => [q.id, `${q.name} (${q.owner}${q.shared ? '' : ', private'})`]);
+    // A private query is shared when the dashboard is saved (after asking), since everyone sees it
+    const queryOptions = queries.map((q) => [q.id, `${q.name} (${q.owner}${q.shared ? '' : ', private - shared on saving'})`]);
     if (!state.queries.has(panel.queryId)) queryOptions.unshift([panel.queryId, `Unavailable query ${panel.queryId}`]);
     const limit = document.createElement('input');
     limit.type = 'number';
@@ -1001,6 +1001,23 @@ async function save(asNew) {
   state.saving = true;
   updateControls();
   try {
+    // Everyone who can use the page can see every dashboard, so the queries it shows must be
+    // shared. Any private ones here are the user's own (no one else's can be seen).
+    const unshared = [...new Set(draft.panels.map((p) => state.queries.get(p.queryId)))]
+      .filter((q) => q && q.shared === false);
+    if (unshared.length > 0) {
+      const names = unshared.map((q) => `"${q.name}"`).join(', ');
+      const one = unshared.length === 1;
+      const choice = await chooseAction(`${one ? 'The query' : 'The queries'} ${names} ${one ? 'is' : 'are'} private, `
+        + `but everyone who can use this page can see dashboards. Share ${one ? 'it' : 'them'} to save the dashboard?`, [
+        { value: 'cancel', label: 'Cancel' },
+        { value: 'share', label: `Share ${one ? 'it' : 'them'} and save`, className: 'btn-primary' },
+      ]);
+      if (choice !== 'share') return false;
+      for (const q of unshared) {
+        state.queries.set(q.id, await api(`queries/${q.id}`, { shared: true }, 'PUT'));
+      }
+    }
     const saved = inPlace
       ? await api(`dashboards/${state.current.id}`, body, 'PUT')
       : await api('dashboards', body);

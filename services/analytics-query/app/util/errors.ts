@@ -52,6 +52,27 @@ export class NotReadyError extends HttpError {
 }
 
 /**
+ * The caller went away before the response (e.g. the page sent a newer query to validate), so the
+ * work for it was stopped. Nothing is sent: there is no one to send it to. 499 is the status
+ * nginx uses for this.
+ */
+export class RequestCancelledError extends HttpError {
+  constructor() {
+    super(499, 'The request was cancelled');
+  }
+}
+
+/**
+ * The query needed more memory than the service allows. It is reported as a failure of the
+ * service, but with a message saying what the caller can do about it.
+ */
+export class QueryOutOfMemoryError extends HttpError {
+  constructor() {
+    super(500, 'The query needed more memory than the analytics query service allows. Filter or aggregate it to use less.');
+  }
+}
+
+/**
  * The query ran past the time limit and was interrupted
  */
 export class QueryTimeoutError extends HttpError {

@@ -3,8 +3,10 @@ import {
   DuckDBTimestampTZValue, DuckDBType, DuckDBTypeId, LIST, listValue, VARCHAR,
 } from '@duckdb/node-api';
 
-import { ColumnInfo, preparedParameters } from './validate';
-import { QueryProblem, QueryTimeoutError, RequestValidationError } from '../util/errors';
+import { ColumnInfo, isQueryError, preparedParameters } from './validate';
+import {
+  QueryOutOfMemoryError, QueryProblem, QueryTimeoutError, RequestCancelledError, RequestValidationError,
+} from '../util/errors';
 
 type ScalarValue = string | number | boolean;
 // A parameter value as it arrives in a request
@@ -217,56 +219,80 @@ function resultRows(reader: DuckDBResultReader, maxRows: number): unknown[][] {
 }
 
 /**
- * A time limit for everything done on one connection: once it passes, whatever is running on the
- * connection is interrupted
+ * A time limit for everything done on one connection: once it passes, or the caller goes away,
+ * whatever is running on the connection is interrupted
  */
 export class Deadline {
   private timedOut = false;
 
+  private abandoned = false;
+
   private timer: NodeJS.Timeout;
 
-  constructor(conn: DuckDBConnection, readonly timeoutMs: number) {
+  private onAbort: () => void;
+
+  /**
+   * @param conn - the connection
+   * @param timeoutMs - the time limit
+   * @param signal - aborted if the caller goes away
+   */
+  constructor(conn: DuckDBConnection, readonly timeoutMs: number, private signal?: AbortSignal) {
     this.timer = setTimeout(() => {
       this.timedOut = true;
       conn.interrupt();
     }, timeoutMs);
+    this.onAbort = (): void => {
+      this.abandoned = true;
+      conn.interrupt();
+    };
+    if (signal?.aborted) this.onAbort();
+    else signal?.addEventListener('abort', this.onAbort, { once: true });
   }
 
   get expired(): boolean {
     return this.timedOut;
   }
 
+  get cancelled(): boolean {
+    return this.abandoned;
+  }
+
   /**
+   * @throws RequestCancelledError if the caller has gone away
    * @throws QueryTimeoutError if the time limit has passed
    */
   check(): void {
+    if (this.abandoned) throw new RequestCancelledError();
     if (this.timedOut) throw new QueryTimeoutError(this.timeoutMs);
   }
 
   clear(): void {
     clearTimeout(this.timer);
+    this.signal?.removeEventListener('abort', this.onAbort);
   }
 }
 
 /**
- * Run a function with a time limit for everything it does on a connection. It is still waited for
- * once the limit passes (it fails when its query is interrupted), so the caller only releases the
- * connection once DuckDB has stopped using it.
+ * Run a function with a time limit for everything it does on a connection, stopping it early if
+ * the caller goes away. It is still waited for once stopped (it fails when its query is
+ * interrupted), so the caller only releases the connection once DuckDB has stopped using it.
  *
  * @param conn - the connection
  * @param timeoutMs - the time limit
  * @param fn - the function, given the deadline to pass on (e.g. to executeQuery)
+ * @param signal - aborted if the caller goes away
  * @returns what the function returns
+ * @throws RequestCancelledError if it fails after the caller went away (whatever it failed with)
  * @throws QueryTimeoutError if it fails after the time limit (whatever it failed with)
  */
 export async function withDeadline<T>(conn: DuckDBConnection, timeoutMs: number,
-  fn: (deadline: Deadline) => Promise<T>): Promise<T> {
-  const deadline = new Deadline(conn, timeoutMs);
+  fn: (deadline: Deadline) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const deadline = new Deadline(conn, timeoutMs, signal);
   try {
     return await fn(deadline);
   } catch (e) {
     // An interrupted query fails with DuckDB's own error, whichever step it was in
-    if (deadline.expired) throw new QueryTimeoutError(timeoutMs);
+    if (deadline.cancelled || deadline.expired) deadline.check();
     throw e;
   } finally {
     deadline.clear();
@@ -283,8 +309,12 @@ export async function withDeadline<T>(conn: DuckDBConnection, timeoutMs: number,
  * @param deadline - the time limit already running for the request (e.g. since it was validated),
  *   or none to give the query limits.timeoutMs from now
  * @returns the result
- * @throws RequestValidationError if the parameters are wrong or the query fails
+ * @throws RequestValidationError if the parameters are wrong or the query fails because of itself
+ *   (see isQueryError)
  * @throws QueryTimeoutError if the query runs past the time limit
+ * @throws RequestCancelledError if the caller went away
+ * @throws QueryOutOfMemoryError if the query needs more memory than the instance allows
+ * @throws DuckDB's error, for a failure that isn't the query's (e.g. reading from S3)
  */
 export async function executeQuery(conn: DuckDBConnection, sql: string, values: Record<string, ParameterValue>,
   limits: QueryLimits, deadline?: Deadline): Promise<QueryResult> {
@@ -304,9 +334,13 @@ export async function executeQuery(conn: DuckDBConnection, sql: string, values: 
       // whole result. (It reads whole chunks, so may get a little further.)
       reader = await prepared.streamAndReadUntil(limits.maxRows + 1);
     } catch (e) {
-      if (deadline.expired) throw new QueryTimeoutError(deadline.timeoutMs);
-      // e.g. a parameter value that can't be converted to the parameter's type
-      throw new RequestValidationError(e.message.replace(/\n\nLINE \d+:[\s\S]*$/, '').trim());
+      if (deadline.cancelled || deadline.expired) deadline.check();
+      // A problem the query caused, e.g. a parameter value that can't be converted to the
+      // parameter's type, or an overflow, is for its author to fix
+      if (isQueryError(e)) throw new RequestValidationError(e.message.replace(/\n\nLINE \d+:[\s\S]*$/, '').trim());
+      if (/^Out of Memory Error: /.test(e.message)) throw new QueryOutOfMemoryError();
+      // Anything else (e.g. reading the Iceberg tables from S3 failed) is a failure of the service
+      throw e;
     }
 
     const columns = reader.columnNames().map((name, i) => ({ name, type: reader.columnType(i).toString() }));

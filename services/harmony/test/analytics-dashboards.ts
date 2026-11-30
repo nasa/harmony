@@ -6,6 +6,7 @@ import { auth } from './helpers/auth';
 import hookServersStartStop from './helpers/servers';
 import { truncateAll } from '../../../packages/util/test/helpers/db';
 import AnalyticsDashboard, { MAX_PANELS } from '../app/models/analytics-dashboard';
+import AnalyticsQuery from '../app/models/analytics-query';
 import db from '../app/util/db';
 
 const ADMIN = 'adam';
@@ -136,6 +137,46 @@ describe('/admin/analytics/dashboards', function () {
 
     it('allows a name another user already has', async function () {
       expect((await admin.create(this.frontend, { name: 'Theirs', panels: [] })).status).to.equal(201);
+    });
+
+    describe('with private queries', function () {
+      let privateId: number;
+      let sharedId: number;
+      before(async function () {
+        const mine = new AnalyticsQuery({ username: ADMIN, name: 'Mine', sql: 'SELECT 1', shared: false });
+        await mine.save(db);
+        privateId = mine.id;
+        const everyones = new AnalyticsQuery({ username: ADMIN, name: 'Everyone\'s', sql: 'SELECT 1', shared: true });
+        await everyones.save(db);
+        sharedId = everyones.id;
+      });
+
+      it('rejects a panel showing a private query, since everyone can see dashboards', async function () {
+        const res = await admin.create(this.frontend, { name: 'Has a private one', panels: [{ queryId: sharedId }, { queryId: privateId }] });
+        expect(res.status).to.equal(400);
+        expect(res.body.errors.map((e) => e.message)).to.eql([
+          `panel 2: saved query ${privateId} is private, and every user of this page can see dashboards - share it first`]);
+        expect((await admin.list(this.frontend)).body.dashboards.map((d) => d.name)).not.to.include('Has a private one');
+      });
+
+      it('accepts panels showing shared queries', async function () {
+        const res = await admin.create(this.frontend, { name: 'All shared', panels: [{ queryId: sharedId }] });
+        expect(res.status).to.equal(201);
+        // But not changing them to a private one
+        const changed = await admin.update(this.frontend, res.body.id, { panels: [{ queryId: privateId }] });
+        expect(changed.status).to.equal(400);
+      });
+
+      it('allows a change that leaves the panels alone, even if a query on it has since been made private', async function () {
+        const res = await admin.create(this.frontend, { name: 'Later made private', panels: [{ queryId: sharedId }] });
+        await db(AnalyticsQuery.table).where({ id: sharedId }).update({ shared: false });
+        try {
+          expect((await admin.update(this.frontend, res.body.id, { description: 'renamed' })).status).to.equal(200);
+          expect((await admin.update(this.frontend, res.body.id, { panels: [{ queryId: sharedId }] })).status).to.equal(400);
+        } finally {
+          await db(AnalyticsQuery.table).where({ id: sharedId }).update({ shared: true });
+        }
+      });
     });
 
     for (const [problem, body] of [
