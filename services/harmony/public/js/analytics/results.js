@@ -104,6 +104,25 @@ export function download(text, filename, type) {
 }
 
 /**
+ * Whether a number written as text is a whole number, judged from the digits rather than the
+ * number they convert to: 1.0000000000000001 converts to 1, but isn't whole. Exponents count, so
+ * 1.5e3 is whole and 15e-1 isn't.
+ *
+ * @param {string} text - the text
+ * @returns {boolean} whether it is a decimal number with no fractional part
+ */
+function isWholeNumberText(text) {
+  const match = /^[+-]?(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(text.trim());
+  if (!match) return false;
+  const [, whole, fraction = '', exponent = '0'] = match;
+  const digits = whole + fraction;
+  if (digits === '') return false;
+  // How many of the digits come after the decimal point, once the exponent is applied
+  const decimals = fraction.length - Number(exponent);
+  return decimals <= 0 || /^0*$/.test(digits.slice(-decimals));
+}
+
+/**
  * Converts one parameter form value to the value the service binds, by the parameter's type
  *
  * @param {string} text - what was entered
@@ -134,14 +153,14 @@ export function parameterValue(text, type, now = Date.now()) {
   if (NUMERIC_TYPE.test(type)) {
     if (text.trim() === '') return null;
     const n = Number(text);
-    if (!Number.isFinite(n) || (INTEGER_TYPE.test(type) && !Number.isInteger(n))) {
+    if (!Number.isFinite(n) || (INTEGER_TYPE.test(type) && !isWholeNumberText(text))) {
       throw new Error(`"${text}" is not a valid ${type}`);
     }
     // Past 2^53 a number may not be the one entered (2^53 + 1 becomes 2^53), so a whole number
     // written out is kept as text, which the service casts exactly (and is saved as written)
     if (INTEGER_TYPE.test(type) && !Number.isSafeInteger(n)) {
       const digits = text.trim();
-      if (/^-?\d+$/.test(digits)) return digits;
+      if (/^[+-]?\d+$/.test(digits)) return digits.replace(/^\+/, '');
       throw new Error(`"${text}" is too large to use exactly - write it out in full`);
     }
     return n;

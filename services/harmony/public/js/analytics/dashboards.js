@@ -260,6 +260,10 @@ async function loadLists() {
   try {
     const [{ dashboards }, { queries }] = await Promise.all([api('dashboards'), api('queries')]);
     state.dashboards = dashboards;
+    // A query whose SQL has changed (e.g. saved in another tab) may have different parameters
+    for (const q of queries) {
+      if (state.queries.get(q.id)?.sql !== q.sql) state.queryParameters.delete(q.id);
+    }
     state.queries = new Map(queries.map((q) => [q.id, q]));
     renderList();
   } catch (e) {
@@ -550,7 +554,8 @@ async function learnParameters(queries, stale) {
   const problems = new Map();
   await eachLimited(queries.filter((q) => !state.queryParameters.has(q.id)), MAX_PARALLEL_QUERIES, async (query) => {
     const validation = await api('validate', { sql: query.sql });
-    if (stale()) return;
+    // Nor if the query has been changed meanwhile: these are its old SQL's parameters
+    if (stale() || state.queries.get(query.id)?.sql !== query.sql) return;
     if (validation.valid) {
       state.queryParameters.set(query.id, validation.parameters);
     } else {
@@ -1022,6 +1027,23 @@ async function save(asNew) {
 }
 
 /**
+ * Stops showing a dashboard, leaving none open. A refresh still running for it stops, so nothing
+ * it was waiting for is drawn for a dashboard that has gone.
+ */
+function closeDashboard() {
+  state.refreshId += 1;
+  state.discovering = false;
+  state.current = null;
+  state.draft = null;
+  state.snapshot = null;
+  state.editing = false;
+  state.tiles = [];
+  $('dashboardGrid').replaceChildren();
+  $('dashboardParameters').hidden = true;
+  $('refreshStatus').textContent = '';
+}
+
+/**
  * Closes the editor, back to viewing the dashboard
  */
 function stopEditing() {
@@ -1051,10 +1073,7 @@ async function cancelEditing() {
       showDashboard(state.current, false);
     } else {
       // A new dashboard that was never saved: there is nothing to go back to
-      state.draft = null;
-      state.snapshot = null;
-      state.editing = false;
-      $('dashboardGrid').replaceChildren();
+      closeDashboard();
       updateControls();
     }
   }
@@ -1072,11 +1091,8 @@ async function deleteDashboard(dashboard) {
   try {
     await api(`dashboards/${dashboard.id}`, undefined, 'DELETE');
     if (state.current?.id === dashboard.id) {
-      state.current = null;
-      state.draft = null;
-      state.snapshot = null;
+      closeDashboard();
       setUrlDashboard(null);
-      $('dashboardGrid').replaceChildren();
     }
     await loadLists();
     updateControls();
