@@ -740,7 +740,7 @@ export async function _getAllVisualizations(
   context: RequestContext, query: CmrQuery, token: string,
 ): Promise<Array<CmrUmmVisualization>> {
   logger.debug('Calling CMR to fetch visualizations');
-  const visualizaitonsResponse = await _cmrPost(context, '/search/visualizations.umm_json_v1_1_0', query, token) as CmrUmmVisResponse;
+  const visualizaitonsResponse = await _cmrPost(context, '/search/visualizations.umm_json_v1_2_0', query, token) as CmrUmmVisResponse;
   const { hits } = visualizaitonsResponse.data;
   let visualizations = visualizaitonsResponse.data.items;
   let numVisualizationsRetrieved = visualizations.length;
@@ -750,7 +750,7 @@ export async function _getAllVisualizations(
     page_num += 1;
     logger.debug(`Paging through visualizations = ${page_num}, numVisualizationsRetrieved = ${numVisualizationsRetrieved}, total hits ${hits}`);
     query.page_num = page_num;
-    const response = await _cmrPost(context, '/search/visualizations.umm_json_v1_1_0', query, token) as CmrUmmVisResponse;
+    const response = await _cmrPost(context, '/search/visualizations.umm_json_v1_2_0', query, token) as CmrUmmVisResponse;
     const pageOfVisualizations = response.data.items;
     visualizations = visualizations.concat(pageOfVisualizations);
     numVisualizationsRetrieved += pageOfVisualizations.length;

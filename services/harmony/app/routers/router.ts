@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import process from 'process';
 
 import cookieParser from 'cookie-parser';
-import express, { json, RequestHandler } from 'express';
+import express, { json, NextFunction, RequestHandler } from 'express';
 import asyncHandler from 'express-async-handler';
 import * as yaml from 'js-yaml';
 import swaggerUi from 'swagger-ui-express';
@@ -86,7 +86,9 @@ export interface RouterConfig {
  * Given an Express.js middleware handler function, returns another
  * Express.js handler that wraps the input function with logging
  * information and ensures the logger accessed by the input function
- * describes the middleware that produced it.
+ * describes the middleware that produced it. Errors thrown (or rejected) by the input
+ * function are passed to `next` so they reach the error handler - Express 4 does not do
+ * this for async handlers, so without it the request would never get a response.
  *
  * @param fn - The middleware handler to wrap with logging
  * @returns The handler wrapped with logging information
@@ -98,9 +100,21 @@ function logged(fn: RequestHandler): RequestHandler {
     const child = logger.child({ component: scope });
     req.context.logger = child;
     const startTime = new Date().getTime();
+    let nextCalled = false;
+    const trackedNext: NextFunction = (err?) => {
+      nextCalled = true;
+      next(err);
+    };
     try {
       child.silly('Invoking middleware');
-      await fn(req, res, next);
+      await fn(req, res, trackedNext);
+    } catch (e) {
+      if (nextCalled || res.headersSent) {
+        // the request has already moved on, so passing the error along would handle it twice
+        child.error('Middleware failed after passing control on', { error: e });
+      } else {
+        next(e);
+      }
     } finally {
       const msTaken = new Date().getTime() - startTime;
       child.silly('Completed middleware', { durationMs: msTaken });
