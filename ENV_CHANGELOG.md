@@ -2,6 +2,15 @@
 Any changes to the environment variables will be documented in this file in chronological
 order with the most recent changes first.
 
+## 2026-12-01
+### Added
+- CMR_TIMEOUT_MS - shared (packages/util): the number of milliseconds to wait for a CMR call,
+  including reading the response body, before failing it (default 300000). Previously CMR calls had
+  no timeout, so a CMR call that never completed left the request hanging. Also applies to the
+  query-cmr service's granule searches.
+- EDL_TIMEOUT_MS - harmony: the number of milliseconds to wait for an Earthdata Login call before
+  failing it (default 90000). Previously Earthdata Login calls had no timeout.
+
 ## 2026-11-16
 ### Added
 - USER_WORK_UPDATER_BATCH_SIZE - cron service: the number of jobs the user work updater looks up

@@ -6,7 +6,7 @@ import * as querystring from 'querystring';
 import FormData from 'form-data';
 import { get, isArray } from 'lodash';
 import { LRUCache } from 'lru-cache';
-import fetch, { Response } from 'node-fetch';
+import fetch, { FetchError, RequestInit, Response } from 'node-fetch';
 import { v4 as uuid } from 'uuid';
 
 import { truncateString } from '@harmony/util/string';
@@ -21,6 +21,34 @@ import { CmrUmmVisualization } from './umm-vis';
 import { isValidUri } from './url';
 
 const { cmrEndpoint, cmrMaxPageSize, clientId, stagingBucket } = env;
+
+// The UMM version requested from the CMR for each concept route searched with a UMM JSON result
+// format, e.g. variables '1.9.0' searches /search/variables.umm_json_v1_9_0. To request a
+// different UMM version for a concept type, change it here (and check the matching Cmr* types
+// below still describe the records returned). null requests the CMR's default (latest) version.
+export const CMR_UMM_VERSIONS = {
+  collections: '1.17.3',
+  granules: null,
+  grids: '0.0.1',
+  services: '1.5.4',
+  variables: '1.9.0',
+  visualizations: '1.2.0',
+} as const satisfies Record<string, string | null>;
+
+export type CmrUmmConceptRoute = keyof typeof CMR_UMM_VERSIONS;
+
+/**
+ * Returns the CMR search path for a UMM JSON search of the given concept route, using the UMM
+ * version from CMR_UMM_VERSIONS
+ *
+ * @param route - The CMR concept route, e.g. 'variables'
+ * @returns the search path, e.g. '/search/variables.umm_json_v1_9_0'
+ */
+export function cmrUmmSearchPath(route: CmrUmmConceptRoute): string {
+  const version: string | null = CMR_UMM_VERSIONS[route];
+  const format = version ? `umm_json_v${version.replace(/\./g, '_')}` : 'umm_json';
+  return `/search/${route}.${format}`;
+}
 
 const clientIdHeader = {
   'Client-id': `${clientId}`,
@@ -417,6 +445,53 @@ function _handleCmrErrors(response: Response): void {
 }
 
 /**
+ * Converts a node-fetch timeout error into a CmrError, leaving any other error unchanged
+ *
+ * @param e - The error thrown while calling the CMR or reading its response
+ * @returns the error to throw
+ */
+function _toCmrTimeoutError(e: unknown): unknown {
+  if (e instanceof FetchError && (e.type === 'request-timeout' || e.type === 'body-timeout')) {
+    logger.error(`CMR call timed out: ${e.message}`);
+    return new CmrError(504, `Timed out waiting for a response from the CMR after ${env.cmrTimeoutMs / 1000} seconds`);
+  }
+  return e;
+}
+
+/**
+ * Calls the CMR using fetch with a CMR_TIMEOUT_MS timeout, so that a CMR call that never
+ * completes fails rather than leaving the caller waiting forever. node-fetch applies the timeout
+ * to receiving the response and again to reading its body, so read the body with _readCmrJson.
+ *
+ * @param url - The full CMR URL to call
+ * @param init - The fetch options
+ * @returns the CMR response
+ * @throws CmrError - with a 504 status if the CMR does not respond within the timeout
+ */
+async function _fetchFromCmr(url: string, init: RequestInit = {}): Promise<CmrResponse> {
+  try {
+    return await fetch(url, { compress: env.cmrAllowCompression, ...init, timeout: env.cmrTimeoutMs });
+  } catch (e) {
+    throw _toCmrTimeoutError(e);
+  }
+}
+
+/**
+ * Reads the JSON body of a response from _fetchFromCmr
+ *
+ * @param response - The CMR response
+ * @returns the parsed JSON body
+ * @throws CmrError - with a 504 status if the body is not received within the timeout
+ */
+async function _readCmrJson(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch (e) {
+    throw _toCmrTimeoutError(e);
+  }
+}
+
+/**
  * Performs a CMR GET at the given path with the given query string
  *
  * @param context - Information related to the user's request
@@ -437,13 +512,11 @@ export async function cmrGetBase(
     ...acceptJsonHeader,
     ...extraHeaders,
   };
-  const response: CmrResponse = await fetch(`${cmrApiConfig.baseURL}${path}?${querystr}`,
-    {
-      method: 'GET',
-      headers,
-      compress: env.cmrAllowCompression,
-    });
-  response.data = await response.json();
+  const response = await _fetchFromCmr(`${cmrApiConfig.baseURL}${path}?${querystr}`, {
+    method: 'GET',
+    headers,
+  });
+  response.data = await _readCmrJson(response);
   return response;
 }
 
@@ -485,13 +558,12 @@ export async function fetchPost(
     ...headers,
     ...makeXRequestIdHeader(context.id),
   };
-  const response: CmrResponse = await fetch(`${cmrApiConfig.baseURL}${path}`, {
+  const response = await _fetchFromCmr(`${cmrApiConfig.baseURL}${path}`, {
     method: 'POST',
     body: formData,
     headers: fullHeaders,
-    compress: env.cmrAllowCompression,
   });
-  response.data = await response.json();
+  response.data = await _readCmrJson(response);
 
   return response;
 }
@@ -680,11 +752,10 @@ async function _cmrPostBody(
     ...jsonContentTypeHeader,
     ...extraHeaders,
   };
-  const response = await fetch(`${cmrApiConfig.baseURL}${path}`, {
+  const response = await _fetchFromCmr(`${cmrApiConfig.baseURL}${path}`, {
     method: 'POST',
     body: JSON.stringify(body),
     headers,
-    compress: env.cmrAllowCompression,
   });
   _handleCmrErrors(response);
 
@@ -704,7 +775,7 @@ async function _getAllVariables(
   context: RequestContext, query: CmrQuery, token: string,
 ): Promise<Array<CmrUmmVariable>> {
   logger.debug('Calling CMR to fetch variables');
-  const variablesResponse = await _cmrPost(context, '/search/variables.umm_json_v1_9_0', query, token) as CmrVariablesResponse;
+  const variablesResponse = await _cmrPost(context, cmrUmmSearchPath('variables'), query, token) as CmrVariablesResponse;
   const { hits } = variablesResponse.data;
   let variables = variablesResponse.data.items;
   let numVariablesRetrieved = variables.length;
@@ -714,7 +785,7 @@ async function _getAllVariables(
     page_num += 1;
     logger.debug(`Paging through variables = ${page_num}, numVariablesRetrieved = ${numVariablesRetrieved}, total hits ${hits}`);
     query.page_num = page_num;
-    const response = await _cmrPost(context, '/search/variables.umm_json_v1_9_0', query, token) as CmrVariablesResponse;
+    const response = await _cmrPost(context, cmrUmmSearchPath('variables'), query, token) as CmrVariablesResponse;
     const pageOfVariables = response.data.items;
     variables = variables.concat(pageOfVariables);
     numVariablesRetrieved += pageOfVariables.length;
@@ -740,7 +811,7 @@ export async function _getAllVisualizations(
   context: RequestContext, query: CmrQuery, token: string,
 ): Promise<Array<CmrUmmVisualization>> {
   logger.debug('Calling CMR to fetch visualizations');
-  const visualizaitonsResponse = await _cmrPost(context, '/search/visualizations.umm_json_v1_2_0', query, token) as CmrUmmVisResponse;
+  const visualizaitonsResponse = await _cmrPost(context, cmrUmmSearchPath('visualizations'), query, token) as CmrUmmVisResponse;
   const { hits } = visualizaitonsResponse.data;
   let visualizations = visualizaitonsResponse.data.items;
   let numVisualizationsRetrieved = visualizations.length;
@@ -750,7 +821,7 @@ export async function _getAllVisualizations(
     page_num += 1;
     logger.debug(`Paging through visualizations = ${page_num}, numVisualizationsRetrieved = ${numVisualizationsRetrieved}, total hits ${hits}`);
     query.page_num = page_num;
-    const response = await _cmrPost(context, '/search/visualizations.umm_json_v1_2_0', query, token) as CmrUmmVisResponse;
+    const response = await _cmrPost(context, cmrUmmSearchPath('visualizations'), query, token) as CmrUmmVisResponse;
     const pageOfVisualizations = response.data.items;
     visualizations = visualizations.concat(pageOfVisualizations);
     numVisualizationsRetrieved += pageOfVisualizations.length;
@@ -776,7 +847,7 @@ async function _getAllServices(
   context: RequestContext, query: CmrQuery, token: string,
 ): Promise<Array<CmrUmmService>> {
   logger.debug('Calling CMR to fetch services');
-  const servicesResponse = await _cmrPost(context, '/search/services.umm_json_v1_5_4', query, token) as CmrServicesResponse;
+  const servicesResponse = await _cmrPost(context, cmrUmmSearchPath('services'), query, token) as CmrServicesResponse;
   const { hits } = servicesResponse.data;
   let services = servicesResponse.data.items;
   let numServicesRetrieved = services.length;
@@ -786,7 +857,7 @@ async function _getAllServices(
     page_num += 1;
     logger.debug(`Paging through services = ${page_num}, numServicesRetrieved = ${numServicesRetrieved}, total hits ${hits}`);
     query.page_num = page_num;
-    const response = await _cmrPost(context, '/search/services.umm_json_v1_5_4', query, token) as CmrServicesResponse;
+    const response = await _cmrPost(context, cmrUmmSearchPath('services'), query, token) as CmrServicesResponse;
     const pageOfServices = response.data.items;
     services = services.concat(pageOfServices);
     numServicesRetrieved += pageOfServices.length;
@@ -811,7 +882,7 @@ async function _queryGrids(
   context: RequestContext, query: CmrQuery, token: string,
 ): Promise<Array<CmrUmmGrid>> {
   logger.debug('Calling CMR to fetch grids');
-  const gridsResponse = await _cmrGet(context, '/search/grids.umm_json_v_0_0_1', query, token) as CmrGridsResponse;
+  const gridsResponse = await _cmrGet(context, cmrUmmSearchPath('grids'), query, token) as CmrGridsResponse;
   return gridsResponse.data.items;
 }
 
@@ -845,7 +916,7 @@ async function _queryUmmCollections(
 ): Promise<Array<CmrUmmCollection>> {
   logger.debug('Calling CMR to fetch UMM collections');
   query.include_non_operational = true;
-  const ummResponse = await _cmrGet(context, '/search/collections.umm_json_v1_17_3', query, token) as CmrUmmCollectionsResponse;
+  const ummResponse = await _cmrGet(context, cmrUmmSearchPath('collections'), query, token) as CmrUmmCollectionsResponse;
   return ummResponse.data.items;
 }
 
@@ -1099,7 +1170,8 @@ export async function queryGranuleUsingMultipartForm(
   if (resultFormat === 'json') {
     granuleResponse = await _cmrPost(context, `/search/granules.${resultFormat}`, form, token, extraHeaders) as CmrGranulesResponse;
   } else {
-    granuleResponse = await _cmrPost(context, `/search/granules.${resultFormat}`, form, token, extraHeaders) as CmrUmmGranulesResponse;
+    // UMM JSON, with the granules version from CMR_UMM_VERSIONS
+    granuleResponse = await _cmrPost(context, cmrUmmSearchPath('granules'), form, token, extraHeaders) as CmrUmmGranulesResponse;
   }
   const cmrHits = parseInt(granuleResponse.headers.get('cmr-hits'), 10);
   const searchAfter = granuleResponse.headers.get('cmr-search-after');
@@ -1466,10 +1538,7 @@ export function filterGranuleLinks(
  */
 export async function getCmrHealth(): Promise<{ healthy: boolean; message?: string }> {
   try {
-    const response: CmrResponse = await fetch(
-      `${cmrApiConfig.baseURL}/search/health`,
-      { compress: env.cmrAllowCompression },
-    );
+    const response = await _fetchFromCmr(`${cmrApiConfig.baseURL}/search/health`);
 
     if (response.status === 200) {
       return { healthy: true };
