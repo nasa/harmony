@@ -26,6 +26,10 @@ class HarmonyServerEnv extends HarmonyEnv {
 
   oauthUid: string;
 
+  @IsInt()
+  @Min(1)
+  edlTimeoutMs: number;
+
   @IsNotEmpty()
   sharedSecretKey: string;
 

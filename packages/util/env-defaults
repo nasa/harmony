@@ -148,6 +148,10 @@ DEFAULT_POD_GRACE_PERIOD_SECS=14400
 # page size to use with CMR calls
 CMR_MAX_PAGE_SIZE=2000
 
+# The number of milliseconds to wait for a CMR call (including reading the response body) before
+# giving up on it and returning an error
+CMR_TIMEOUT_MS=300000
+
 # True if compressed CMR responses are allowed, in some environments compressed responses fail
 CMR_ALLOW_COMPRESSION=false
 

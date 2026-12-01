@@ -104,7 +104,7 @@
     "ajv": "^8.12.0",
     "ajv-formats": "^3.0.1",
     "ajv-formats-draft2019": "^1.6.1",
-    "axios": "^1.20.0",
+    "axios": "^1.21.0",
     "body-parser": "^1.19.0",
     "class-validator": "^0.14.0",
     "cookie-parser": "^1.4.5",
@@ -244,6 +244,6 @@
     "semver": "^7.6.2",
     "tar": "^7.5.21",
     "trim-newlines": "4.0.1",
-    "ws": "^8.21.0"
+    "ws": "^8.23.0"
   }
 }
