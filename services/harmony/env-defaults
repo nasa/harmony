@@ -241,6 +241,10 @@ OAUTH_PASSWORD=
 OAUTH_REDIRECT_URI=http://localhost:3000/oauth2/redirect
 OAUTH_HOST=https://uat.urs.earthdata.nasa.gov
 
+# The number of milliseconds to wait for an Earthdata Login call before giving up on it and
+# returning an error
+EDL_TIMEOUT_MS=90000
+
 ###########################################################################
 #                               Test Suite                                #
 #                                                                         #

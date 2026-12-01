@@ -68,6 +68,7 @@ export async function getUserIdRequest(context: RequestContext, userToken: strin
           token: userToken,
         },
         headers: { authorization: `Bearer ${clientToken}`, 'X-Request-Id': context.id },
+        timeout: env.edlTimeoutMs,
       },
     );
     const userId = response.data.uid;
@@ -93,7 +94,8 @@ async function getUserGroups(context: RequestContext, username: string)
   try {
     const clientToken = await getClientCredentialsToken(context.logger);
     const response = await axios.default.get(
-      `${edlUserGroupsBaseUrl}/${username}`, { headers: { Authorization: `Bearer ${clientToken}`, 'X-Request-Id': context.id } },
+      `${edlUserGroupsBaseUrl}/${username}`,
+      { headers: { Authorization: `Bearer ${clientToken}`, 'X-Request-Id': context.id }, timeout: env.edlTimeoutMs },
     );
     const groups = response.data?.user_groups.map((group) => group.group_id) || [];
     return groups;
@@ -176,13 +178,15 @@ async function _verifyUserEula(context: RequestContext, username: string, eulaId
     logger.debug(`Verify user Eula, user: ${username}, eulaId: ${eulaId}`);
     const clientToken = await getClientCredentialsToken(context.logger);
     const response = await axios.default.get(
-      edlVerifyUserEulaUrl(username, eulaId), { headers: { Authorization: `Bearer ${clientToken}`, 'X-Request-Id': context.id } },
+      edlVerifyUserEulaUrl(username, eulaId),
+      { headers: { Authorization: `Bearer ${clientToken}`, 'X-Request-Id': context.id }, timeout: env.edlTimeoutMs },
     );
     eulaResponse = response.data;
     statusCode = response.status;
   } catch (e) {
-    eulaResponse = e.response.data;
-    statusCode = e.response.status;
+    // no response means EDL was never reached or didn't respond in time (EDL_TIMEOUT_MS)
+    eulaResponse = e.response?.data ?? { msg: undefined, error: e.message, accept_eula_url: undefined };
+    statusCode = e.response?.status ?? 500;
   }
   return {
     statusCode,
@@ -329,7 +333,7 @@ export async function isAdminUser(req: HarmonyRequest): Promise<boolean> {
 export async function isEdlHealthy(context: RequestContext): Promise<boolean> {
   const { logger } = context;
   try {
-    const response = await axios.default.get(`${env.oauthHost}/home`);
+    const response = await axios.default.get(`${env.oauthHost}/home`, { timeout: env.edlTimeoutMs });
     return response.status === 200;
   } catch (e) {
     logger.error('Failed to access EDL home page.');
