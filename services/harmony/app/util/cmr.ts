@@ -6,7 +6,7 @@ import * as querystring from 'querystring';
 import FormData from 'form-data';
 import { get, isArray } from 'lodash';
 import { LRUCache } from 'lru-cache';
-import fetch, { FetchError, RequestInit, Response } from 'node-fetch';
+import fetch, { RequestInit, Response } from 'node-fetch';
 import { v4 as uuid } from 'uuid';
 
 import { truncateString } from '@harmony/util/string';
@@ -62,10 +62,6 @@ export const cmrApiConfig = {
 
 const acceptJsonHeader = {
   Accept: 'application/json',
-};
-
-const jsonContentTypeHeader = {
-  'Content-Type': 'application/json',
 };
 
 export enum CmrPermission {
@@ -445,49 +441,43 @@ function _handleCmrErrors(response: Response): void {
 }
 
 /**
- * Converts a node-fetch timeout error into a CmrError, leaving any other error unchanged
+ * Converts an abort caused by the CMR_TIMEOUT_MS deadline into a CmrError, leaving any other
+ * error (including an abort from a caller supplied signal) unchanged
  *
  * @param e - The error thrown while calling the CMR or reading its response
+ * @param deadline - The CMR_TIMEOUT_MS deadline signal for the call
  * @returns the error to throw
  */
-function _toCmrTimeoutError(e: unknown): unknown {
-  if (e instanceof FetchError && (e.type === 'request-timeout' || e.type === 'body-timeout')) {
-    logger.error(`CMR call timed out: ${e.message}`);
+function _toCmrTimeoutError(e: unknown, deadline: AbortSignal): unknown {
+  if (deadline.aborted && e instanceof Error && e.name === 'AbortError') {
+    logger.error(`CMR call timed out after ${env.cmrTimeoutMs}ms: ${e.message}`);
     return new CmrError(504, `Timed out waiting for a response from the CMR after ${env.cmrTimeoutMs / 1000} seconds`);
   }
   return e;
 }
 
 /**
- * Calls the CMR using fetch with a CMR_TIMEOUT_MS timeout, so that a CMR call that never
- * completes fails rather than leaving the caller waiting forever. node-fetch applies the timeout
- * to receiving the response and again to reading its body, so read the body with _readCmrJson.
+ * Calls the CMR using fetch and reads the whole response body, with a single CMR_TIMEOUT_MS
+ * deadline covering both, so that a CMR call that never completes fails rather than leaving the
+ * caller waiting forever. Any signal passed in `init` still aborts the call too.
  *
  * @param url - The full CMR URL to call
  * @param init - The fetch options
- * @returns the CMR response
- * @throws CmrError - with a 504 status if the CMR does not respond within the timeout
+ * @returns the CMR response and its body. The body has already been read, so use `body`
+ * rather than reading it from the response.
+ * @throws CmrError - with a 504 status if the CMR does not respond within the deadline
  */
-async function _fetchFromCmr(url: string, init: RequestInit = {}): Promise<CmrResponse> {
+async function _fetchFromCmr(
+  url: string, init: RequestInit = {},
+): Promise<{ response: CmrResponse; body: string }> {
+  const deadline = AbortSignal.timeout(env.cmrTimeoutMs);
+  const signal = init.signal ? AbortSignal.any([deadline, init.signal as AbortSignal]) : deadline;
   try {
-    return await fetch(url, { compress: env.cmrAllowCompression, ...init, timeout: env.cmrTimeoutMs });
+    const response: CmrResponse = await fetch(url, { compress: env.cmrAllowCompression, ...init, signal });
+    const body = await response.text();
+    return { response, body };
   } catch (e) {
-    throw _toCmrTimeoutError(e);
-  }
-}
-
-/**
- * Reads the JSON body of a response from _fetchFromCmr
- *
- * @param response - The CMR response
- * @returns the parsed JSON body
- * @throws CmrError - with a 504 status if the body is not received within the timeout
- */
-async function _readCmrJson(response: Response): Promise<unknown> {
-  try {
-    return await response.json();
-  } catch (e) {
-    throw _toCmrTimeoutError(e);
+    throw _toCmrTimeoutError(e, deadline);
   }
 }
 
@@ -512,11 +502,11 @@ export async function cmrGetBase(
     ...acceptJsonHeader,
     ...extraHeaders,
   };
-  const response = await _fetchFromCmr(`${cmrApiConfig.baseURL}${path}?${querystr}`, {
+  const { response, body } = await _fetchFromCmr(`${cmrApiConfig.baseURL}${path}?${querystr}`, {
     method: 'GET',
     headers,
   });
-  response.data = await _readCmrJson(response);
+  response.data = JSON.parse(body);
   return response;
 }
 
@@ -558,13 +548,12 @@ export async function fetchPost(
     ...headers,
     ...makeXRequestIdHeader(context.id),
   };
-  const response = await _fetchFromCmr(`${cmrApiConfig.baseURL}${path}`, {
+  const { response, body } = await _fetchFromCmr(`${cmrApiConfig.baseURL}${path}`, {
     method: 'POST',
     body: formData,
     headers: fullHeaders,
   });
-  response.data = await _readCmrJson(response);
-
+  response.data = JSON.parse(body);
   return response;
 }
 
@@ -728,35 +717,6 @@ async function _cmrPost(
     'X-Request-Id': context.id,
   };
   const response = await module.exports.cmrPostBase(context, path, form, token, headers);
-  _handleCmrErrors(response);
-
-  return response;
-}
-
-/**
- * POST data to the CMR using data for the body instead of a multipart form
- *
- * @param path - The absolute path on the cmR API to the resource being queried
- * @param body - Data to POST
- * @param extraHeaders - Additional headers to pass with the request
- * @returns The CMR result
- */
-async function _cmrPostBody(
-  path: string,
-  body: object,
-  extraHeaders = {},
-): Promise<CmrResponse> {
-  const headers = {
-    ...clientIdHeader,
-    ...acceptJsonHeader,
-    ...jsonContentTypeHeader,
-    ...extraHeaders,
-  };
-  const response = await _fetchFromCmr(`${cmrApiConfig.baseURL}${path}`, {
-    method: 'POST',
-    body: JSON.stringify(body),
-    headers,
-  });
   _handleCmrErrors(response);
 
   return response;
@@ -1538,15 +1498,15 @@ export function filterGranuleLinks(
  */
 export async function getCmrHealth(): Promise<{ healthy: boolean; message?: string }> {
   try {
-    const response = await _fetchFromCmr(`${cmrApiConfig.baseURL}/search/health`);
+    const { response, body } = await _fetchFromCmr(`${cmrApiConfig.baseURL}/search/health`);
 
     if (response.status === 200) {
       return { healthy: true };
     } else {
       const contentType = response.headers.get('content-type');
       const message = contentType?.includes('application/json')
-        ? JSON.stringify(await response.json())
-        : truncateString(await response.text(), 300);
+        ? JSON.stringify(JSON.parse(body))
+        : truncateString(body, 300);
       logger.error(`CMR is down. ${message}`);
       return { healthy: false, message: `CMR is down. ${message}` };
     }
