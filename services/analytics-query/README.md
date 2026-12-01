@@ -200,3 +200,13 @@ Outside local development the service needs:
   can read. The harmony frontend needs the same value.
 - a read-only IAM role for its service account (`s3tables:Get*`/`List*` and `s3:GetObject` on the
   table bucket)
+- HTTPS. As deployed, the service serves HTTPS on `PORT` (3000) with the certificate and key in the
+  `analytics-query-tls` k8s secret, which harmony-ci-cd creates, pointed to by
+  `ANALYTICS_QUERY_TLS_CERT_FILE` and `ANALYTICS_QUERY_TLS_KEY_FILE` (PEM files). Every route is
+  served over it, including `/liveness` and `/readiness`, so the k8s probes use HTTPS. The EKS
+  harmony frontend calls it at `https://harmony-analytics-query.harmony.svc.cluster.local:3000`
+  (`ANALYTICS_QUERY_URL`), and trusts the certificate through `NODE_EXTRA_CA_CERTS`, which Node's
+  default HTTPS agent (and so the frontend's axios requests) honors. The service won't start with
+  only one of the two settings, or with a file it can't read. With neither set, as in local
+  development (`bin/start-dev-services`, `bin/deploy-services`), it serves plain HTTP; the startup
+  log says which.

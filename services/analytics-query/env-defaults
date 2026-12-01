@@ -1,6 +1,13 @@
 # Port the API and health check server listens on
 PORT=3000
 
+# The PEM certificate and private key files to serve HTTPS with, on PORT. Set both to serve HTTPS
+# (as deployed, from the analytics-query-tls secret harmony-ci-cd creates), or neither to serve
+# plain HTTP (local development). The service won't start with only one set, or with a file it
+# can't read.
+ANALYTICS_QUERY_TLS_CERT_FILE=
+ANALYTICS_QUERY_TLS_KEY_FILE=
+
 # The ARN of the S3 Table bucket holding the Iceberg analytics tables (the same bucket the cron
 # service's analytics job writes to). Not needed when using ministack, whose Iceberg REST endpoint
 # serves its one bucket at any ARN.
