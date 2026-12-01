@@ -1,3 +1,7 @@
+import { readFileSync } from 'fs';
+import * as http from 'http';
+import * as https from 'https';
+
 import express from 'express';
 
 import { AnalyticsDb } from './query/analytics-db';
@@ -64,6 +68,37 @@ export function createApp(db: AnalyticsDb): express.Express {
 }
 
 /**
+ * The certificate and private key to serve HTTPS with
+ */
+export interface TlsFiles {
+  certFile: string;
+  keyFile: string;
+}
+
+/**
+ * Get the certificate and key to serve HTTPS with, from the environment
+ *
+ * @returns the files, or null to serve plain HTTP (neither is set - env.ts rejects just one)
+ */
+export function tlsFiles(): TlsFiles | null {
+  const { analyticsQueryTlsCertFile: certFile, analyticsQueryTlsKeyFile: keyFile } = env;
+  return certFile && keyFile ? { certFile, keyFile } : null;
+}
+
+/**
+ * Create the server for the app: HTTPS with the given certificate and key, or plain HTTP (for local
+ * development) without them. Every route - the health checks as well as the API - is served by it.
+ *
+ * @param app - the app
+ * @param tls - the certificate and key, or null for HTTP
+ * @returns the server, not yet listening
+ */
+export function createServer(app: express.Express, tls: TlsFiles | null): http.Server | https.Server {
+  if (!tls) return http.createServer(app);
+  return https.createServer({ cert: readFileSync(tls.certFile), key: readFileSync(tls.keyFile) }, app);
+}
+
+/**
  * Set up the instance, retrying until it succeeds (e.g. while ministack is still starting)
  */
 async function initWithRetry(db: AnalyticsDb): Promise<void> {
@@ -82,8 +117,9 @@ async function initWithRetry(db: AnalyticsDb): Promise<void> {
 export default async function start(): Promise<void> {
   const db = createDb();
   const app = createApp(db);
-  app.listen(env.port, '0.0.0.0', () => {
-    log.info(`Application listening on port ${env.port}`);
+  const tls = tlsFiles();
+  createServer(app, tls).listen(env.port, '0.0.0.0', () => {
+    log.info(`Application listening on port ${env.port}, serving ${tls ? 'HTTPS' : 'HTTP'}`);
   });
   await initWithRetry(db);
 }
