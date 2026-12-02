@@ -242,6 +242,9 @@
     "js-yaml": "^4.3.0",
     "jsonpath-plus": "^10.0.7",
     "linkify-it": "^5.0.2",
+    "node-gyp": {
+      "tar": "7.5.24"
+    },
     "semver": "^7.6.2",
     "tar": "^8.0.5",
     "trim-newlines": "4.0.1",
