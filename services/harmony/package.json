@@ -242,7 +242,7 @@
     "jsonpath-plus": "^10.0.7",
     "linkify-it": "^5.0.2",
     "semver": "^7.6.2",
-    "tar": "^7.5.21",
+    "tar": "7.5.21",
     "trim-newlines": "4.0.1",
     "ws": "^8.23.0"
   }
