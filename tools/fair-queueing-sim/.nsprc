@@ -2,5 +2,73 @@
   "GHSA-g3hv-75wg-m249": {
     "active": true,
     "notes": "minimatch through sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc), no fix available without sqlite3 6.x. node-gyp only matches static glob patterns when building the driver, never attacker-controlled input, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-25mm-r35j-6hgm": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-mhqm-9wj8-w7r4": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-jmj2-9c5q-vw73": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-hqgx-p3r3-2cfg": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-gvrf-jx37-rjv5": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-6wwr-g865-f46r": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-4pf9-5fpx-xmr6": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-3wwj-8j6r-q339": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-98v3-7xjr-fg83": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-wpwg-r92p-fjjh": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-rgjp-p5j7-w36x": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-qv2w-fc3h-pm27": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-p96f-8xj2-g85p": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-mpg7-vg3p-wc3m": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-ffhw-4r4q-5cwv": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-7c32-79xj-j3jp": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-72fp-85cc-g945": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
   }
 }
