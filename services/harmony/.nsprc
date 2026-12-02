@@ -1,8 +1,4 @@
 {
-  "GHSA-g3hv-75wg-m249": {
-    "active": true,
-    "notes": "minimatch through dev dependency copyfiles, no fix available. copyfiles only matches static, developer-authored glob patterns in build scripts, never attacker-controlled input"
-  },
   "GHSA-25mm-r35j-6hgm": {
     "active": true,
     "notes": "tar < 8 via node-gyp (sqlite3/libpq native builds). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives"
@@ -68,6 +64,14 @@
     "notes": "tar < 8 via node-gyp (sqlite3/libpq native builds). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives"
   },
   "GHSA-72fp-85cc-g945": {
+    "active": true,
+    "notes": "tar < 8 via node-gyp (sqlite3/libpq native builds). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives"
+  },
+  "GHSA-xm6h-2993-3ch9": {
+    "active": true,
+    "notes": "tar < 8 via node-gyp (sqlite3/libpq native builds). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives"
+  },
+  "GHSA-9hmx-4f52-v64x": {
     "active": true,
     "notes": "tar < 8 via node-gyp (sqlite3/libpq native builds). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives"
   }
