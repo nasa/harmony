@@ -66,6 +66,16 @@ function niceStep(raw) {
   return nice * exponent;
 }
 
+/**
+ * Rounds a step of a count axis up to a clean whole number, so small counts aren't labeled with
+ * repeated rounded fractions (0, 1, 1, 2, 2)
+ * @param {number} raw - the raw step
+ * @returns {number} the clean step
+ */
+export function niceCountStep(raw) {
+  return Math.max(1, niceStep(raw));
+}
+
 // Clean steps for an axis of durations (ms): seconds, minutes, hours, and days
 const DURATION_STEPS = [
   1, 2, 5, 10, 20, 50, 100, 200, 500,
@@ -465,6 +475,7 @@ export function table(columns, rows, options = {}) {
  * @param {string} options.title - the title
  * @param {string} [options.subtitle] - the subtitle
  * @param {HTMLElement} [options.legend] - the legend
+ * @param {HTMLElement} [options.actions] - controls shown in the header beside the table toggle
  * @param {function(HTMLElement): void} options.renderChart - renders the chart into an element
  * @param {function(): HTMLElement} options.renderTable - builds the table view
  */
@@ -486,7 +497,7 @@ export function chartCard(container, options) {
       h('div', {},
         h('h3', { className: 'viz-title', textContent: options.title }),
         options.subtitle ? h('p', { className: 'viz-subtitle', textContent: options.subtitle }) : null),
-      toggle),
+      h('div', { className: 'viz-actions' }, options.actions, toggle)),
     showTable ? null : options.legend,
     body,
   ];

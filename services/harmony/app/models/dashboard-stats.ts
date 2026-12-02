@@ -2,8 +2,9 @@ import { Knex } from 'knex';
 
 import { JobStatus } from './job';
 import {
-  DURATION_BUCKET_COLUMNS, DURATION_BUCKET_UPPER_BOUNDS_MS, FAILURE_STATS, JOB_STATS, SERVICE_STATS,
-  StatsTableFamily, toDate, truncateToHour, USER_STATS, WORK_ITEM_METRIC_COLUMNS,
+  DOWNLOAD_STATS, DURATION_BUCKET_COLUMNS, DURATION_BUCKET_UPPER_BOUNDS_MS, FAILURE_STATS,
+  JOB_DURATION_BUCKET_COLUMNS, JOB_STATS, SERVICE_STATS, StatsTableFamily, toDate, truncateToHour,
+  USER_STATS, whereCollectionKeyIncludes, WORK_ITEM_METRIC_COLUMNS,
 } from './work-items-stats';
 import { epochMsSql, Transaction } from '../util/db';
 import { RequestValidationError } from '../util/errors';
@@ -186,12 +187,15 @@ export function bucketCount(range: StatsRange): number {
  * spread evenly within each bucket. The open ended last bucket is assumed to end at the maximum
  * duration, and the estimate never exceeds the maximum.
  *
- * @param buckets - the count of durations in each bucket (see DURATION_BUCKET_UPPER_BOUNDS_MS)
+ * @param buckets - the count of durations in each bucket
  * @param maxMs - the maximum duration
  * @param percentile - the percentile, between 0 and 1
+ * @param bounds - the upper bounds of the buckets (DURATION_BUCKET_UPPER_BOUNDS_MS by default)
  * @returns the estimated duration in ms, or null if the histogram is empty
  */
-export function estimatePercentile(buckets: number[], maxMs: number, percentile: number): number | null {
+export function estimatePercentile(
+  buckets: number[], maxMs: number, percentile: number, bounds = DURATION_BUCKET_UPPER_BOUNDS_MS,
+): number | null {
   const total = buckets.reduce((a, b) => a + b, 0);
   if (total === 0) {
     return null;
@@ -201,8 +205,8 @@ export function estimatePercentile(buckets: number[], maxMs: number, percentile:
   for (let i = 0; i < buckets.length; i++) {
     const count = buckets[i];
     if (count > 0 && cumulative + count >= target) {
-      const lower = i === 0 ? 0 : DURATION_BUCKET_UPPER_BOUNDS_MS[i - 1];
-      const bound = DURATION_BUCKET_UPPER_BOUNDS_MS[i] ?? Math.max(maxMs, lower);
+      const lower = i === 0 ? 0 : bounds[i - 1];
+      const bound = bounds[i] ?? Math.max(maxMs, lower);
       const upper = Math.max(lower, Math.min(bound, maxMs || bound));
       const estimate = lower + ((target - cumulative) / count) * (upper - lower);
       return Math.round(maxMs > 0 ? Math.min(estimate, maxMs) : estimate);
@@ -276,6 +280,9 @@ export interface WorkItemMetrics {
   max_duration_ms: number;
   retry_count: number;
   sum_items_size: number;
+  pod_duration_count: number;
+  sum_pod_duration_ms: number;
+  max_pod_duration_ms: number;
   // only for service level rows
   buckets?: number[];
 }
@@ -295,10 +302,15 @@ function withBuckets(row: Record<string, unknown>): WorkItemMetrics & Record<str
   return result as unknown as WorkItemMetrics & Record<string, unknown>;
 }
 
-// Optional constraints on the stats rows read
+// Optional constraints on the stats rows read. serviceChain and collection only apply to the
+// families keyed by them (USER_STATS and JOB_STATS), and host to DOWNLOAD_STATS.
 export interface StatsFilters {
   serviceIDs?: string[];
   username?: string;
+  serviceChain?: string;
+  // a collection concept ID - matches rows whose collection key includes it
+  collection?: string;
+  host?: string;
 }
 
 /**
@@ -327,18 +339,37 @@ function statsQuery(
     .select(selects)
     .where(timeColumn, '>=', range.start)
     .andWhere(timeColumn, '<', range.end);
-  const { serviceIDs, username } = options.filters ?? {};
+  const { serviceIDs, username, serviceChain, collection, host } = options.filters ?? {};
   if (serviceIDs) {
     query.whereIn('service_id', serviceIDs);
   }
   if (username !== undefined) {
     query.where('username', username);
   }
+  if (serviceChain !== undefined) {
+    query.where('service_chain', serviceChain);
+  }
+  if (collection !== undefined) {
+    whereCollectionKeyIncludes(query, collection);
+  }
+  if (host !== undefined) {
+    query.where('host', host);
+  }
   const groups = options.byBucket ? ['bucket', ...groupBy] : groupBy;
   if (groups.length > 0) {
     query.groupBy(groups);
   }
   return query;
+}
+
+/**
+ * Gets whether filters constrain the rows by a dimension only the user level stats have
+ *
+ * @param filters - the filters
+ * @returns true if the filters have a user, service chain, or collection
+ */
+export function hasDimensionFilters(filters?: StatsFilters): boolean {
+  return filters?.username !== undefined || filters?.serviceChain !== undefined || filters?.collection !== undefined;
 }
 
 // Service level work item stats for a service and status
@@ -348,7 +379,8 @@ export interface ServiceStatusTotals extends WorkItemMetrics {
 }
 
 /**
- * Gets the work item totals for a range by service and status
+ * Gets the work item totals for a range by service and status. With filters by user, service
+ * chain, or collection they are read from the user level stats, which have no duration histograms.
  *
  * @param trx - the transaction
  * @param range - the range
@@ -358,6 +390,10 @@ export interface ServiceStatusTotals extends WorkItemMetrics {
 export async function getServiceTotals(
   trx: Transaction, range: StatsRange, filters?: StatsFilters,
 ): Promise<ServiceStatusTotals[]> {
+  if (hasDimensionFilters(filters)) {
+    const rows = await statsQuery(trx, USER_STATS, range, ['service_id', 'status'], { filters });
+    return rows.map((r) => numericRow(r, WORK_ITEM_METRIC_COLUMNS) as unknown as ServiceStatusTotals);
+  }
   const rows = await statsQuery(trx, SERVICE_STATS, range, ['service_id', 'status'], { filters });
   return rows.map((r) => withBuckets(r) as unknown as ServiceStatusTotals);
 }
@@ -369,7 +405,8 @@ export interface StatusBucketTotals extends WorkItemMetrics {
 }
 
 /**
- * Gets the work item totals for each time series bucket of a range by status
+ * Gets the work item totals for each time series bucket of a range by status. With filters by
+ * user, service chain, or collection they are read from the user level stats.
  *
  * @param trx - the transaction
  * @param range - the range
@@ -379,6 +416,10 @@ export interface StatusBucketTotals extends WorkItemMetrics {
 export async function getStatusSeries(
   trx: Transaction, range: StatsRange, filters?: StatsFilters,
 ): Promise<StatusBucketTotals[]> {
+  if (hasDimensionFilters(filters)) {
+    // eslint-disable-next-line @typescript-eslint/no-use-before-define
+    return getDimensionSeries(trx, range, filters);
+  }
   const rows = await statsQuery(trx, SERVICE_STATS, range, ['status'], { byBucket: true, filters });
   return rows.map((r) => ({ ...withBuckets(r), bucket: Number(r.bucket) }) as unknown as StatusBucketTotals);
 }
@@ -391,33 +432,58 @@ export interface ServiceBucketCounts {
   count: number;
 }
 
+
 /**
- * Gets the work item counts for each time series bucket of a range by service and status
+ * Gets the work item counts for each time series bucket of a range by service and status. With
+ * filters by user, service chain, or collection they are read from the user level stats.
  *
  * @param trx - the transaction
  * @param range - the range
+ * @param filters - optional constraints on the rows
  * @returns the counts
  */
-export async function getServiceSeries(trx: Transaction, range: StatsRange): Promise<ServiceBucketCounts[]> {
-  const { table, timeColumn } = tableFor(SERVICE_STATS, range);
-  const rows = await trx(table)
-    .select(
-      trx.raw(`${bucketIndexSql(trx, timeColumn, range).toQuery()} AS bucket`),
-      'service_id', 'status', trx.raw('SUM(count) AS count'))
-    .where(timeColumn, '>=', range.start)
-    .andWhere(timeColumn, '<', range.end)
-    .groupBy(['bucket', 'service_id', 'status']);
+export async function getServiceSeries(
+  trx: Transaction, range: StatsRange, filters?: StatsFilters,
+): Promise<ServiceBucketCounts[]> {
+  const family = hasDimensionFilters(filters) ? USER_STATS : SERVICE_STATS;
+  const rows = await statsQuery(trx, { ...family, metricColumns: ['count'] }, range, ['service_id', 'status'],
+    { byBucket: true, filters });
   return rows.map((r) => ({
     bucket: Number(r.bucket), service_id: r.service_id, status: r.status, count: Number(r.count),
   }));
 }
 
-// User level work item stats
-export interface UserTotals extends WorkItemMetrics {
-  username: string;
+// The dimensions the user level work item stats can be grouped by
+export type Dimension = 'username' | 'service_chain' | 'collection' | 'service_id';
+
+// User level work item stats, for whichever dimensions they were grouped by
+export interface DimensionTotals extends WorkItemMetrics {
+  username?: string;
+  service_chain?: string;
+  collection?: string;
   service_id?: string;
   status: string;
 }
+
+/**
+ * Gets the work item totals for a range from the user level stats by the given dimensions and
+ * status
+ *
+ * @param trx - the transaction
+ * @param range - the range
+ * @param dimensions - the dimensions to group by
+ * @param filters - optional constraints on the rows
+ * @returns the totals
+ */
+export async function getDimensionTotals(
+  trx: Transaction, range: StatsRange, dimensions: Dimension[], filters?: StatsFilters,
+): Promise<DimensionTotals[]> {
+  const rows = await statsQuery(trx, USER_STATS, range, [...dimensions, 'status'], { filters });
+  return rows.map((r) => numericRow(r, WORK_ITEM_METRIC_COLUMNS) as unknown as DimensionTotals);
+}
+
+// User level work item stats
+export type UserTotals = DimensionTotals & { username: string };
 
 /**
  * Gets the work item totals for a range by user (and optionally service) and status
@@ -431,9 +497,8 @@ export interface UserTotals extends WorkItemMetrics {
 export async function getUserTotals(
   trx: Transaction, range: StatsRange, byService: boolean, filters?: StatsFilters,
 ): Promise<UserTotals[]> {
-  const groupBy = byService ? ['username', 'service_id', 'status'] : ['username', 'status'];
-  const rows = await statsQuery(trx, USER_STATS, range, groupBy, { filters });
-  return rows.map((r) => numericRow(r, WORK_ITEM_METRIC_COLUMNS) as unknown as UserTotals);
+  return getDimensionTotals(
+    trx, range, byService ? ['username', 'service_id'] : ['username'], filters) as Promise<UserTotals[]>;
 }
 
 // User level work item stats in a time series bucket
@@ -443,20 +508,59 @@ export interface UserBucketTotals extends WorkItemMetrics {
 }
 
 /**
+ * Gets the work item totals for each time series bucket of a range from the user level stats by
+ * status - e.g. for a user, service chain, or collection
+ *
+ * @param trx - the transaction
+ * @param range - the range
+ * @param filters - constraints on the rows
+ * @returns the totals
+ */
+export async function getDimensionSeries(
+  trx: Transaction, range: StatsRange, filters: StatsFilters,
+): Promise<UserBucketTotals[]> {
+  const rows = await statsQuery(trx, USER_STATS, range, ['status'], { byBucket: true, filters });
+  return rows.map((r) => ({
+    ...numericRow(r, WORK_ITEM_METRIC_COLUMNS), bucket: Number(r.bucket),
+  }) as unknown as UserBucketTotals);
+}
+
+/**
  * Gets the work item totals for each time series bucket of a range for a user by status
  *
  * @param trx - the transaction
  * @param range - the range
  * @param username - the user
+ * @param filters - further constraints on the rows
  * @returns the totals
  */
 export async function getUserSeries(
-  trx: Transaction, range: StatsRange, username: string,
+  trx: Transaction, range: StatsRange, username: string, filters: StatsFilters = {},
 ): Promise<UserBucketTotals[]> {
-  const rows = await statsQuery(trx, USER_STATS, range, ['status'], { byBucket: true, filters: { username } });
-  return rows.map((r) => ({
-    ...numericRow(r, WORK_ITEM_METRIC_COLUMNS), bucket: Number(r.bucket),
-  }) as unknown as UserBucketTotals);
+  return getDimensionSeries(trx, range, { ...filters, username });
+}
+
+/**
+ * Gets the collections with the most work items in a range
+ *
+ * @param trx - the transaction
+ * @param range - the range
+ * @param limit - the maximum number of collection keys to return
+ * @returns the collection keys (see collectionKey) and their work item counts, most first
+ */
+export async function getTopCollections(
+  trx: Transaction, range: StatsRange, limit: number,
+): Promise<{ collection: string, count: number }[]> {
+  const { table, timeColumn } = tableFor(USER_STATS, range);
+  const rows = await trx(table)
+    .select('collection', trx.raw('SUM(count) AS count'))
+    .where(timeColumn, '>=', range.start)
+    .andWhere(timeColumn, '<', range.end)
+    .andWhere('collection', '<>', '')
+    .groupBy('collection')
+    .orderByRaw('SUM(count) DESC')
+    .limit(limit);
+  return rows.map((r) => ({ collection: r.collection, count: Number(r.count) }));
 }
 
 // A count of failed or warning work items with a message category
@@ -487,6 +591,8 @@ export async function getFailureCategories(
 // Stats of the jobs that finished in a range
 export interface JobTotals {
   username?: string;
+  service_chain?: string;
+  collection?: string;
   is_async: boolean;
   status: string;
   count: number;
@@ -495,26 +601,75 @@ export interface JobTotals {
   sum_granules: number;
   sum_input_size: number;
   sum_output_size: number;
+  // the job duration histogram (see JOB_DURATION_BUCKET_UPPER_BOUNDS_MS)
+  buckets: number[];
 }
 
 /**
  * Gets the stats of the jobs that finished in a range by whether they were asynchronous and status,
- * and optionally by user
+ * and optionally by user, service chain, and/or collection
  *
  * @param trx - the transaction
  * @param range - the range
- * @param byUser - whether to also group by user
+ * @param byUser - whether to also group by user, or the dimensions to also group by
  * @param filters - optional constraints on the rows
  * @returns the totals
  */
 export async function getJobTotals(
-  trx: Transaction, range: StatsRange, byUser: boolean, filters?: StatsFilters,
+  trx: Transaction, range: StatsRange, byUser: boolean | ('username' | 'service_chain' | 'collection')[],
+  filters?: StatsFilters,
 ): Promise<JobTotals[]> {
-  const groupBy = byUser ? ['username', 'is_async', 'status'] : ['is_async', 'status'];
-  const rows = await statsQuery(trx, JOB_STATS, range, groupBy, { filters });
-  return rows.map((r) => ({
-    ...numericRow(r, JOB_STATS.metricColumns), is_async: Boolean(r.is_async),
-  }) as unknown as JobTotals);
+  let dimensions: string[] = [];
+  if (Array.isArray(byUser)) {
+    dimensions = byUser;
+  } else if (byUser) {
+    dimensions = ['username'];
+  }
+  const rows = await statsQuery(trx, JOB_STATS, range, [...dimensions, 'is_async', 'status'], { filters });
+  return rows.map((r) => {
+    const row = numericRow(r, JOB_STATS.metricColumns);
+    const buckets = JOB_DURATION_BUCKET_COLUMNS.map((c) => row[c] as number);
+    for (const c of JOB_DURATION_BUCKET_COLUMNS) {
+      delete row[c];
+    }
+    return { ...row, is_async: Boolean(r.is_async), buckets } as unknown as JobTotals;
+  });
+}
+
+// Download stats for a range, for whichever columns they were grouped by
+export interface DownloadTotals {
+  service_id?: string;
+  host?: string;
+  status?: string;
+  bucket?: number;
+  work_item_count: number;
+  download_count: number;
+  sum_bytes: number;
+  sum_download_ms: number;
+  max_download_ms: number;
+}
+
+/**
+ * Gets the download stats for a range by the given columns
+ *
+ * @param trx - the transaction
+ * @param range - the range
+ * @param groupBy - the columns to group by
+ * @param options - whether to group by time series bucket, and constraints on the rows
+ * @returns the totals
+ */
+export async function getDownloadTotals(
+  trx: Transaction, range: StatsRange, groupBy: ('service_id' | 'host' | 'status')[],
+  options: { byBucket?: boolean, filters?: StatsFilters } = {},
+): Promise<DownloadTotals[]> {
+  const rows = await statsQuery(trx, DOWNLOAD_STATS, range, groupBy, options);
+  return rows.map((r) => {
+    const row = numericRow(r, DOWNLOAD_STATS.metricColumns) as unknown as DownloadTotals;
+    if (options.byBucket) {
+      row.bucket = Number(r.bucket);
+    }
+    return row;
+  });
 }
 
 // A job that has not finished
@@ -613,6 +768,13 @@ export async function getJobsWithWorkItemStatus(
   }
   if (filters.username !== undefined) {
     query.where('j.username', filters.username);
+  }
+  if (filters.serviceChain !== undefined) {
+    query.where('j.service_name', filters.serviceChain);
+  }
+  if (filters.collection !== undefined) {
+    // collectionIds is a JSON array of concept IDs, which never contain quotes or LIKE wildcards
+    query.where('j.collectionIds', 'like', `%"${filters.collection.replace(/["%_\\]/g, '')}"%`);
   }
   const rows = await query;
   return rows.map((r) => ({

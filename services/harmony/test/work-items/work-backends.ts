@@ -414,6 +414,41 @@ describe('Work Backends', function () {
       });
     });
 
+    describe('when the service pod reports its duration and downloads', async function () {
+      hookJobCreation(jobRecord);
+      hookWorkflowStepCreation(workflowStepRecord);
+      hookWorkItemCreation({ ...workItemRecord, status: WorkItemStatus.RUNNING, startedAt: new Date() });
+      const update = {
+        ...workItemRecord,
+        status: WorkItemStatus.SUCCESSFUL,
+        results: [getStacLocation({ id: workItemRecord.id, jobID: workItemRecord.jobID }, 'catalog.json')],
+        outputItemSizes: [1],
+        scrollID: '-1234',
+        duration: 1234,
+        downloads: [
+          { host: 'a.example.com', count: 2, bytes: 2048, sumMs: 400, maxMs: 300 },
+          { host: 'not-a-summary' },
+        ],
+      };
+      before(async () => {
+        await fakeServiceStacOutput(update.jobID, update.id);
+      });
+      hookWorkItemUpdate((r) => r.send(update));
+
+      it('records the pod\'s duration separately from the total duration', async function () {
+        const [row] = await db('work_items').where({ id: this.workItem.id });
+        expect(row.pod_duration).to.equal(1234);
+        expect(row.duration).to.be.at.least(1234);
+      });
+
+      it('records the valid download summaries', async function () {
+        const [row] = await db('work_items').where({ id: this.workItem.id });
+        expect(JSON.parse(row.download_stats)).to.eql([
+          { host: 'a.example.com', count: 2, bytes: 2048, sumMs: 400, maxMs: 300 },
+        ]);
+      });
+    });
+
     describe('when the work item succeeded', async function () {
       hookJobCreation(jobRecord);
       hookWorkflowStepCreation(workflowStepRecord);

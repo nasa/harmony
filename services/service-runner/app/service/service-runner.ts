@@ -9,7 +9,7 @@ import { sanitizeImage } from '@harmony/util/string';
 
 
 import {
-  getItemLogsLocation, getStacLocation, WorkItemRecord,
+  DownloadSummary, getItemLogsLocation, getStacLocation, WorkItemRecord,
 } from '../../../harmony/app/models/work-item-interface';
 import logger from '../../../harmony/app/util/log';
 import { objectStoreForProtocol } from '../../../harmony/app/util/object-store';
@@ -32,6 +32,7 @@ export interface ServiceResponse {
   hits?: number;
   scrollID?: string;
   retryable?: boolean;
+  downloads?: DownloadSummary[];
 }
 
 // how long to let a worker run before giving up
@@ -39,6 +40,9 @@ const { workerTimeout } = env;
 
 // service exit code for Out Of Memory error
 const OOM_EXIT_CODE = '137';
+
+// the longest worker log line scanned for a download entry
+const MAX_DOWNLOAD_LOG_LINE_LENGTH = 16_384;
 
 // maximum size a data operation can be before it must be passed as a file using
 // --harmony-input-file <path> instead of passed as a command line argument using
@@ -74,7 +78,62 @@ export class LogStream extends stream.Writable {
   _write(chunk, enc: BufferEncoding, next: (error?: Error | null) => void): void {
     const logStr: string = chunk.toString('utf8');
     this._handleLogString(logStr);
+    this._scanForDownloads(logStr);
     next();
+  }
+
+  // the downloads logged by the worker so far, by host
+  downloadsByHost = new Map<string, DownloadSummary>();
+
+  // the end of the output so far that isn't a complete line yet
+  partialLine = '';
+
+  /**
+   * Gets the downloads the worker logged, by host
+   * @returns the download summaries, or undefined if no downloads were logged
+   */
+  downloads(): DownloadSummary[] | undefined {
+    // the output may not end with a newline
+    if (this.partialLine) {
+      this._scanForDownloads('\n');
+    }
+    return this.downloadsByHost.size > 0 ? [...this.downloadsByHost.values()] : undefined;
+  }
+
+  /**
+   * Scans the worker's output for the `timing.download.end` entries harmony-service-lib logs (as
+   * JSON) after each download, and adds them to the download summaries. Output chunks don't line up
+   * with log entries - a chunk can hold several lines or part of one - so lines are reassembled first.
+   * @param logStr - a chunk of the worker's output
+   */
+  _scanForDownloads(logStr: string): void {
+    const lines = (this.partialLine + logStr).split(/\r?\n/);
+    this.partialLine = lines.pop();
+    // download entries are short, so a longer unfinished line (e.g. output without newlines) can't be
+    // one - drop it rather than buffering, and re-splitting, an ever growing string
+    if (this.partialLine.length > MAX_DOWNLOAD_LOG_LINE_LENGTH) {
+      this.partialLine = '';
+    }
+    for (const line of lines) {
+      if (!line.includes('timing.download.end')) {
+        continue;
+      }
+      try {
+        const entry = JSON.parse(line);
+        const { host, durationMs, size } = entry;
+        if (entry.message === 'timing.download.end' && typeof host === 'string'
+          && Number.isFinite(durationMs) && Number.isFinite(size)) {
+          const summary = this.downloadsByHost.get(host) ?? { host, count: 0, bytes: 0, sumMs: 0, maxMs: 0 };
+          summary.count += 1;
+          summary.bytes += size;
+          summary.sumMs += durationMs;
+          summary.maxMs = Math.max(summary.maxMs, durationMs);
+          this.downloadsByHost.set(host, summary);
+        }
+      } catch {
+        // not a JSON log entry
+      }
+    }
   }
 
   /**
@@ -415,7 +474,8 @@ export async function runServiceFromPull(
         await sleep(retryDelay);
         retryDelay = retryDelayMultiplier * retryDelay;
       } else {
-        return result;
+        // the downloads are reported whether the service succeeded or not
+        return { ...result, downloads: stdOut.downloads() };
       }
     }
 

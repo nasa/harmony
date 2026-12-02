@@ -270,6 +270,16 @@ serviceConfigs.forEach(validateServiceConfig);
 export const serviceNames = serviceConfigs.map((c) => c.name);
 
 /**
+ * Gets the names of the services configured in services.yml for this CMR environment, which are
+ * the service chains jobs are given to (a job's service_name)
+ *
+ * @returns the names, loaded when services.yml was
+ */
+export function getServiceNames(): string[] {
+  return [...serviceNames];
+}
+
+/**
  * Reset the service configuration so that new environment variable values
  * can be applied to services.yml.
  */

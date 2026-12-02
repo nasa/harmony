@@ -5,7 +5,8 @@ import { truncateAll } from '../../../../packages/util/test/helpers/db';
 import { JobStatus } from '../../app/models/job';
 import { WorkItemStatus } from '../../app/models/work-item-interface';
 import {
-  DURATION_BUCKET_COLUMNS, pruneWorkItemStats, toDate, upsertWorkItemStats,
+  collectionKey, collectionKeyIncludes, DURATION_BUCKET_COLUMNS, JOB_DURATION_BUCKET_COLUMNS, pruneWorkItemStats,
+  toDate, upsertWorkItemStats,
 } from '../../app/models/work-items-stats';
 import db from '../../app/util/db';
 import { rawSaveJob } from '../helpers/jobs';
@@ -177,6 +178,88 @@ describe('dashboard stats aggregation when a work item moves to a later minute',
 
     const rows = await db('work_items_stats');
     expect(rows.map((r) => [toDate(r.minute).getTime(), Number(r.count)])).to.eql([[at(3).getTime(), 1]]);
+  });
+});
+
+describe('dashboard stats aggregation of service chains, collections, pod durations, and downloads', function () {
+  before(truncateAll);
+  after(truncateAll);
+  before(async function () {
+    await saveJob('job-a', { username: 'alice', service_name: 'chain-a', collectionIds: ['C2-PROV', 'C1-PROV'] });
+    await saveJob('job-b', { username: 'alice', service_name: 'chain-b', collectionIds: ['C1-PROV'] });
+    await saveWorkItem({ jobID: 'job-a', status: WorkItemStatus.SUCCESSFUL, duration: 3000, pod_duration: 2000, updatedAt: at(0, 5) });
+    await saveWorkItem({
+      jobID: 'job-a', status: WorkItemStatus.FAILED, duration: 1000, pod_duration: -1, updatedAt: at(0, 10),
+      download_stats: JSON.stringify([{ host: 'h1', count: 2, bytes: 100, sumMs: 30, maxMs: 20 }, { host: 'h2', count: 1, bytes: 5, sumMs: 5, maxMs: 5 }]),
+    });
+    await saveWorkItem({
+      jobID: 'job-b', status: WorkItemStatus.SUCCESSFUL, duration: 500, pod_duration: 400, updatedAt: at(0, 20),
+      download_stats: JSON.stringify([{ host: 'h1', count: 1, bytes: 50, sumMs: 40, maxMs: 40 }]),
+    });
+    // malformed download stats are ignored
+    await saveWorkItem({ jobID: 'job-b', status: WorkItemStatus.SUCCESSFUL, duration: 500, updatedAt: at(0, 30), download_stats: 'not json' });
+    await saveJob('done-a', {
+      username: 'alice', service_name: 'chain-a', collectionIds: ['C1-PROV'], status: JobStatus.SUCCESSFUL,
+      createdAt: at(-2), updatedAt: at(0, 40),
+    });
+    await setWatermark(at(-5));
+    await upsertWorkItemStats(db);
+  });
+
+  it('keys the user stats by service chain and collection', async function () {
+    const rows = await db('user_work_items_stats').orderBy(['service_chain', 'status']);
+    expect(rows.map((r) => [r.service_chain, r.collection, r.status, Number(r.count)])).to.eql([
+      ['chain-a', 'C1-PROV,C2-PROV', 'failed', 1],
+      ['chain-a', 'C1-PROV,C2-PROV', 'successful', 1],
+      ['chain-b', 'C1-PROV', 'successful', 2],
+    ]);
+  });
+
+  it('records the pod durations separately, only for work items that reported one', async function () {
+    const rows = await db('work_items_stats').orderBy('status');
+    expect(rows.map((r) => [r.status, Number(r.pod_duration_count), Number(r.sum_pod_duration_ms), Number(r.max_pod_duration_ms)]))
+      .to.eql([['failed', 0, 0, 0], ['successful', 2, 2400, 2000]]);
+    const [{ total }] = await db('user_work_items_stats').sum({ total: 'sum_pod_duration_ms' });
+    expect(Number(total)).to.equal(2400);
+  });
+
+  it('keys the job stats by service chain and collection, with a duration histogram', async function () {
+    const [row] = await db('job_stats');
+    expect([row.service_chain, row.collection]).to.eql(['chain-a', 'C1-PROV']);
+    // 2 minutes 40 seconds is in the 1-5 minute bucket
+    expect(JOB_DURATION_BUCKET_COLUMNS.map((c) => Number(row[c]))).to.eql([0, 0, 1, 0, 0, 0, 0, 0]);
+  });
+
+  it('aggregates the downloads by service, host, and work item status', async function () {
+    const rows = await db('work_items_download_stats').orderBy(['host', 'status']);
+    expect(rows.map((r) => [r.host, r.status, Number(r.work_item_count), Number(r.download_count), Number(r.sum_bytes),
+      Number(r.sum_download_ms), Number(r.max_download_ms)])).to.eql([
+      ['h1', 'failed', 1, 2, 100, 30, 20],
+      ['h1', 'successful', 1, 1, 50, 40, 40],
+      ['h2', 'failed', 1, 1, 5, 5, 5],
+    ]);
+    expect(await db('work_items_download_stats_hourly')).to.have.length(3);
+  });
+
+  it('counts a finished job once even if it is aggregated again', async function () {
+    await setWatermark(at(-5));
+    await upsertWorkItemStats(db);
+    const [{ total }] = await db('job_stats').sum({ total: 'count' });
+    expect(Number(total)).to.equal(1);
+  });
+});
+
+describe('collection keys', function () {
+  it('sorts and joins a job\'s collections', function () {
+    expect(collectionKey('["C2-B","C1-A"]')).to.equal('C1-A,C2-B');
+    expect(collectionKey('[]')).to.equal('');
+    expect(collectionKey('not json')).to.equal('');
+    expect(collectionKey(null)).to.equal('');
+  });
+
+  it('matches a collection among a key\'s collections', function () {
+    expect(collectionKeyIncludes('C1-A,C2-B', 'C2-B')).to.be.true;
+    expect(collectionKeyIncludes('C1-A,C2-B', 'C2')).to.be.false;
   });
 });
 

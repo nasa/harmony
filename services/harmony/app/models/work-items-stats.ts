@@ -1,5 +1,6 @@
 import { Knex } from 'knex';
 
+import { DownloadSummary } from './work-item-interface';
 import { durationMsSql, getCurrentTime, Transaction, truncateMinuteSql } from '../util/db';
 
 const MS_PER_HOUR = 3_600_000;
@@ -12,9 +13,23 @@ export const DURATION_BUCKET_UPPER_BOUNDS_MS = [1_000, 5_000, 15_000, 60_000, 30
 export const DURATION_BUCKET_COLUMNS = Array.from(
   { length: DURATION_BUCKET_UPPER_BOUNDS_MS.length + 1 }, (_, i) => `duration_bucket_${i}`);
 
-// The metric columns kept for work items at both the service and user levels
+// The upper bounds (exclusive, in ms) of the job duration histogram buckets stored with the job
+// stats, as for DURATION_BUCKET_UPPER_BOUNDS_MS. Changing these requires a migration of the stored
+// buckets.
+export const JOB_DURATION_BUCKET_UPPER_BOUNDS_MS = [
+  10_000, 60_000, 300_000, 900_000, 3_600_000, 21_600_000, 86_400_000,
+];
+
+export const JOB_DURATION_BUCKET_COLUMNS = Array.from(
+  { length: JOB_DURATION_BUCKET_UPPER_BOUNDS_MS.length + 1 }, (_, i) => `job_duration_bucket_${i}`);
+
+// The metric columns kept for work items at both the service and user levels. The duration is the
+// total time from when the service pod pulled the work item to when its update was processed, and
+// the pod duration only the time the pod reported spending on it - the difference is the time the
+// update spent in the update queue and being processed.
 export const WORK_ITEM_METRIC_COLUMNS = [
   'count', 'duration_count', 'sum_duration_ms', 'max_duration_ms', 'retry_count', 'sum_items_size',
+  'pod_duration_count', 'sum_pod_duration_ms', 'max_pod_duration_ms',
 ];
 
 // The work item statuses that are aggregated (the terminal ones)
@@ -45,11 +60,12 @@ export const SERVICE_STATS: StatsTableFamily = {
   metricColumns: [...WORK_ITEM_METRIC_COLUMNS, ...DURATION_BUCKET_COLUMNS],
 };
 
-// The per-user (and service) work item stats
+// The per-user work item stats, also by service chain (the job's service_name), collection (see
+// collectionKey), and service
 export const USER_STATS: StatsTableFamily = {
   minuteTable: 'user_work_items_stats',
   hourlyTable: 'user_work_items_stats_hourly',
-  keyColumns: ['username', 'service_id', 'status'],
+  keyColumns: ['username', 'service_chain', 'collection', 'service_id', 'status'],
   metricColumns: WORK_ITEM_METRIC_COLUMNS,
 };
 
@@ -61,15 +77,80 @@ export const FAILURE_STATS: StatsTableFamily = {
   metricColumns: ['count'],
 };
 
-// The per-user stats of jobs that finished (reached a terminal status)
+// The per-user stats of jobs that finished (reached a terminal status), also by service chain and
+// collection
 export const JOB_STATS: StatsTableFamily = {
   minuteTable: 'job_stats',
   hourlyTable: 'job_stats_hourly',
-  keyColumns: ['username', 'is_async', 'status'],
-  metricColumns: ['count', 'sum_duration_ms', 'max_duration_ms', 'sum_granules', 'sum_input_size', 'sum_output_size'],
+  keyColumns: ['username', 'service_chain', 'collection', 'is_async', 'status'],
+  metricColumns: [
+    'count', 'sum_duration_ms', 'max_duration_ms', 'sum_granules', 'sum_input_size', 'sum_output_size',
+    ...JOB_DURATION_BUCKET_COLUMNS,
+  ],
 };
 
-export const ALL_STATS_TABLE_FAMILIES = [SERVICE_STATS, USER_STATS, FAILURE_STATS, JOB_STATS];
+// The downloads made by work items by service, host (download site), and the work items' status
+export const DOWNLOAD_STATS: StatsTableFamily = {
+  minuteTable: 'work_items_download_stats',
+  hourlyTable: 'work_items_download_stats_hourly',
+  keyColumns: ['service_id', 'host', 'status'],
+  metricColumns: ['work_item_count', 'download_count', 'sum_bytes', 'sum_download_ms', 'max_download_ms'],
+};
+
+export const ALL_STATS_TABLE_FAMILIES = [SERVICE_STATS, USER_STATS, FAILURE_STATS, JOB_STATS, DOWNLOAD_STATS];
+
+// The longest collection key stored (the column's size)
+const MAX_COLLECTION_KEY_LENGTH = 1024;
+
+/**
+ * Gets the collection key of a job's stats: its collection concept ID, or for a job with several
+ * collections their sorted IDs joined with commas
+ *
+ * @param collectionIds - the job's collectionIds column (a JSON array)
+ * @returns the key, or '' if the job has no collections
+ */
+export function collectionKey(collectionIds: unknown): string {
+  try {
+    const ids = typeof collectionIds === 'string' ? JSON.parse(collectionIds) : collectionIds;
+    if (!Array.isArray(ids)) {
+      return '';
+    }
+    return ids.map(String).sort().join(',').slice(0, MAX_COLLECTION_KEY_LENGTH);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Gets whether a collection key (see collectionKey) includes a collection
+ *
+ * @param key - the collection key
+ * @param collection - the collection concept ID
+ * @returns true if the key is the collection, or a list of collections including it
+ */
+export function collectionKeyIncludes(key: string, collection: string): boolean {
+  return key.split(',').includes(collection);
+}
+
+/**
+ * Adds a condition to a stats query that its rows' collection key includes a collection (see
+ * collectionKeyIncludes)
+ *
+ * @param query - the query, over a table with a collection column
+ * @param collection - the collection concept ID
+ * @param column - the collection column
+ */
+export function whereCollectionKeyIncludes(query: Knex.QueryBuilder, collection: string, column = 'collection'): void {
+  // concept IDs never contain the LIKE wildcards or commas, but escape them anyway
+  const escaped = collection.replace(/[\\%_]/g, (c) => `\\${c}`);
+  const like = '?? LIKE ? ESCAPE \'\\\'';
+  query.where((q) => {
+    q.where(column, collection)
+      .orWhereRaw(like, [column, `${escaped},%`])
+      .orWhereRaw(like, [column, `%,${escaped}`])
+      .orWhereRaw(like, [column, `%,${escaped},%`]);
+  });
+}
 
 // The maximum number of rows inserted per statement
 const INSERT_BATCH_SIZE = 500;
@@ -111,6 +192,25 @@ export function toDate(value: unknown): Date {
 // Whether an aggregated work item has a duration that should be included in duration stats
 const HAS_DURATION_SQL = '(wi.status <> \'canceled\' AND wi.duration >= 0)';
 
+// Whether an aggregated work item has a pod duration that should be included in duration stats
+const HAS_POD_DURATION_SQL = '(wi.status <> \'canceled\' AND wi.pod_duration >= 0)';
+
+/**
+ * Gets the SQL to count rows of an aggregated query whose duration falls in a histogram bucket
+ *
+ * @param bucket - the index of the bucket
+ * @param bounds - the upper bounds of the buckets
+ * @param duration - the SQL for the duration
+ * @param condition - the SQL for whether a row has a duration to count
+ * @returns the SQL expression
+ */
+function histogramBucketSql(bucket: number, bounds: number[], duration: string, condition: string): string {
+  const lower = bucket === 0 ? 0 : bounds[bucket - 1];
+  const upper = bounds[bucket];
+  const upperCondition = upper === undefined ? '' : ` AND ${duration} < ${upper}`;
+  return `SUM(CASE WHEN ${condition} AND ${duration} >= ${lower}${upperCondition} THEN 1 ELSE 0 END)`;
+}
+
 /**
  * Gets the SQL to count rows of an aggregated work item query whose duration falls in a
  * histogram bucket. Canceled work items, and those without a recorded duration (-1), are never
@@ -120,15 +220,13 @@ const HAS_DURATION_SQL = '(wi.status <> \'canceled\' AND wi.duration >= 0)';
  * @returns the SQL expression
  */
 function durationBucketSql(bucket: number): string {
-  const lower = bucket === 0 ? 0 : DURATION_BUCKET_UPPER_BOUNDS_MS[bucket - 1];
-  const upper = DURATION_BUCKET_UPPER_BOUNDS_MS[bucket];
-  const upperCondition = upper === undefined ? '' : ` AND wi.duration < ${upper}`;
-  return `SUM(CASE WHEN ${HAS_DURATION_SQL} AND wi.duration >= ${lower}${upperCondition} THEN 1 ELSE 0 END)`;
+  return histogramBucketSql(bucket, DURATION_BUCKET_UPPER_BOUNDS_MS, 'wi.duration', HAS_DURATION_SQL);
 }
 
 /**
  * Aggregates the work items updated at or after the cutoff into per-minute rows by service,
- * status, and the username of the work item's job, in a single scan of work_items.
+ * status, and the username, service chain, and collections of the work item's job, in a single
+ * scan of work_items.
  *
  * @param trx - the transaction to use for querying
  * @param cutoff - the start of the first minute to aggregate
@@ -143,18 +241,25 @@ async function aggregateWorkItemsByUser(trx: Transaction, cutoff: Date): Promise
       'wi.serviceID as service_id',
       'wi.status as status',
       trx.raw('COALESCE(j.username, \'\') as username'),
+      trx.raw('COALESCE(j.service_name, \'\') as service_chain'),
+      trx.raw('COALESCE(j."collectionIds", \'[]\') as collection_ids'),
       trx.raw('COUNT(*) as count'),
       trx.raw(`SUM(CASE WHEN ${HAS_DURATION_SQL} THEN 1 ELSE 0 END) as duration_count`),
       trx.raw(`SUM(CASE WHEN ${HAS_DURATION_SQL} THEN ROUND(wi.duration) ELSE 0 END) as sum_duration_ms`),
       trx.raw(`MAX(CASE WHEN ${HAS_DURATION_SQL} THEN ROUND(wi.duration) ELSE 0 END) as max_duration_ms`),
       trx.raw('SUM(wi."retryCount") as retry_count'),
       trx.raw('SUM(wi."totalItemsSize") as sum_items_size'),
+      trx.raw(`SUM(CASE WHEN ${HAS_POD_DURATION_SQL} THEN 1 ELSE 0 END) as pod_duration_count`),
+      trx.raw(`SUM(CASE WHEN ${HAS_POD_DURATION_SQL} THEN ROUND(wi.pod_duration) ELSE 0 END) as sum_pod_duration_ms`),
+      trx.raw(`MAX(CASE WHEN ${HAS_POD_DURATION_SQL} THEN ROUND(wi.pod_duration) ELSE 0 END) as max_pod_duration_ms`),
       ...DURATION_BUCKET_COLUMNS.map((column, i) => trx.raw(`${durationBucketSql(i)} as ${column}`)),
     )
     .where('wi.updatedAt', '>=', cutoff)
     .whereIn('wi.status', TERMINAL_WORK_ITEM_STATUSES)
-    .groupByRaw('1, 2, 3, 4');
-  return rows.map((row) => ({ ...row, minute: toDate(row.minute) }));
+    .groupByRaw('1, 2, 3, 4, 5, 6');
+  return rows.map(({ collection_ids: collectionIds, ...row }) => ({
+    ...row, minute: toDate(row.minute), collection: collectionKey(collectionIds),
+  }));
 }
 
 /**
@@ -183,8 +288,8 @@ async function aggregateWorkItemFailures(trx: Transaction, cutoff: Date): Promis
 
 /**
  * Aggregates the jobs that finished (were last updated in a terminal status) at or after the
- * cutoff into per-minute rows by username, whether they were asynchronous, and status. A job's
- * duration is the time from its creation to its last update.
+ * cutoff into per-minute rows by username, service chain, collection, whether they were
+ * asynchronous, and status. A job's duration is the time from its creation to its last update.
  *
  * @param trx - the transaction to use for querying
  * @param cutoff - the start of the first minute to aggregate
@@ -199,6 +304,8 @@ async function aggregateJobs(trx: Transaction, cutoff: Date): Promise<StatsRow[]
     .select(
       trx.raw(`${minute} as minute`),
       'username',
+      trx.raw('COALESCE(service_name, \'\') as service_chain'),
+      trx.raw('"collectionIds" as collection_ids'),
       trx.raw(`${isAsync} as is_async`),
       'status',
       trx.raw('COUNT(*) as count'),
@@ -207,11 +314,15 @@ async function aggregateJobs(trx: Transaction, cutoff: Date): Promise<StatsRow[]
       trx.raw('SUM("numInputGranules") as sum_granules'),
       trx.raw('SUM(COALESCE(original_data_size, 0)) as sum_input_size'),
       trx.raw('SUM(COALESCE(output_data_size, 0)) as sum_output_size'),
+      ...JOB_DURATION_BUCKET_COLUMNS.map((column, i) => trx.raw(
+        `${histogramBucketSql(i, JOB_DURATION_BUCKET_UPPER_BOUNDS_MS, duration, 'TRUE')} as ${column}`)),
     )
     .where('updatedAt', '>=', cutoff)
     .whereIn('status', TERMINAL_JOB_STATUSES)
-    .groupByRaw('1, 2, 3, 4');
-  return rows.map((row) => ({ ...row, minute: toDate(row.minute), is_async: Boolean(row.is_async) }));
+    .groupByRaw('1, 2, 3, 4, 5, 6');
+  return rows.map(({ collection_ids: collectionIds, ...row }) => ({
+    ...row, minute: toDate(row.minute), is_async: Boolean(row.is_async), collection: collectionKey(collectionIds),
+  }));
 }
 
 /**
@@ -247,6 +358,47 @@ function combineRows(
     }
   }
   return [...combined.values()];
+}
+
+/**
+ * Aggregates the downloads of the work items updated at or after the cutoff into per-minute rows
+ * by service, host, and work item status. The downloads are summarized per work item (by host) in
+ * work_items.download_stats, so are combined here rather than in the query.
+ *
+ * @param trx - the transaction to use for querying
+ * @param cutoff - the start of the first minute to aggregate
+ * @returns the aggregated rows
+ */
+async function aggregateDownloads(trx: Transaction, cutoff: Date): Promise<StatsRow[]> {
+  const minute = truncateMinuteSql(trx, '"updatedAt"');
+  const workItems = await trx('work_items')
+    .select(trx.raw(`${minute} as minute`), 'serviceID', 'status', 'download_stats')
+    .where('updatedAt', '>=', cutoff)
+    .whereIn('status', TERMINAL_WORK_ITEM_STATUSES)
+    .whereNotNull('download_stats');
+  const rows: StatsRow[] = [];
+  for (const workItem of workItems) {
+    let downloads: DownloadSummary[];
+    try {
+      downloads = JSON.parse(workItem.download_stats);
+    } catch {
+      continue;
+    }
+    for (const d of Array.isArray(downloads) ? downloads : []) {
+      rows.push({
+        minute: toDate(workItem.minute),
+        service_id: workItem.serviceID,
+        host: d.host,
+        status: workItem.status,
+        work_item_count: 1,
+        download_count: d.count,
+        sum_bytes: d.bytes,
+        sum_download_ms: d.sumMs,
+        max_download_ms: d.maxMs,
+      });
+    }
+  }
+  return combineRows(rows, 'minute', (row) => row.minute as Date, DOWNLOAD_STATS);
 }
 
 /**
@@ -292,7 +444,8 @@ async function replaceStats(
 
 /**
  * Aggregates recently updated work items and finished jobs into the per-minute dashboard stats
- * tables (work_items_stats, user_work_items_stats, work_items_failure_stats, and job_stats), and
+ * tables (work_items_stats, user_work_items_stats, work_items_failure_stats, job_stats, and
+ * work_items_download_stats), and
  * recomputes the hourly rollups of the hours they fall in.
  *
  * Uses a watermark table to ensure no data is missed if the cron fails or is delayed.
@@ -328,6 +481,7 @@ export async function upsertWorkItemStats(trx: Transaction): Promise<number> {
   await replaceStats(trx, FAILURE_STATS, cutoff, await aggregateWorkItemFailures(trx, cutoff));
   await replaceStats(trx, JOB_STATS, cutoff,
     combineRows(await aggregateJobs(trx, cutoff), 'minute', (row) => row.minute as Date, JOB_STATS));
+  await replaceStats(trx, DOWNLOAD_STATS, cutoff, await aggregateDownloads(trx, cutoff));
 
   await trx('run_watermarks')
     .where({ name: 'work_item_stats_update' })

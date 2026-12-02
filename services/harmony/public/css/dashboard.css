@@ -11,6 +11,7 @@
   --viz-border: rgba(11, 11, 11, 0.1);
   --viz-series-1: #2a78d6;
   --viz-series-2: #eb6834;
+  --viz-series-3: #1baa7d;
   --viz-neutral: #898781;
   --viz-status-good: #0ca30c;
   --viz-status-warning: #fab219;
@@ -52,6 +53,19 @@
   font-weight: 600 !important;
 }
 
+.dashboard .me-1 {
+  margin-right: 0.25rem !important;
+}
+
+.dashboard .ms-1 {
+  margin-left: 0.25rem !important;
+}
+
+/* Controls hidden for the selected tab, whatever their display */
+.dashboard [hidden] {
+  display: none !important;
+}
+
 .custom-range[hidden] {
   display: none !important;
 }
@@ -75,9 +89,40 @@
   width: auto;
 }
 
-#serviceFilter,
-#userFilter {
+#breakdownFilter {
   width: 220px;
+}
+
+#collectionFilter {
+  width: 240px;
+}
+
+/* The breakdown tabs */
+.breakdown-tabs {
+  border-bottom: 1px solid var(--viz-border);
+}
+
+.breakdown-tabs .nav-link {
+  background: none;
+  border: 1px solid transparent;
+  border-top-left-radius: 6px;
+  border-top-right-radius: 6px;
+  margin-bottom: -1px;
+  padding: 0.4rem 0.9rem;
+  color: var(--viz-text-secondary);
+}
+
+.breakdown-tabs .nav-link.active {
+  color: var(--viz-text-primary);
+  font-weight: 600;
+  background: var(--viz-surface);
+  border-color: var(--viz-border) var(--viz-border) var(--viz-surface);
+}
+
+.breakdown-tabs .nav-link:focus-visible,
+#breakdownPanel:focus-visible {
+  outline: 2px solid var(--viz-series-1);
+  outline-offset: 2px;
 }
 
 .section-heading {
@@ -176,6 +221,25 @@
 
 .viz-toggle {
   flex-shrink: 0;
+}
+
+.viz-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-shrink: 0;
+}
+
+.canceled-toggle {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  color: var(--viz-text-secondary);
+}
+
+.canceled-toggle .form-check-input {
+  position: static;
+  margin: 0 0.25rem 0 0;
 }
 
 .viz-legend {
@@ -375,6 +439,11 @@
   vertical-align: middle;
 }
 
+/* The first column holds the disclosure button and the row's name, which shouldn't wrap apart */
+.dashboard-table td:first-child {
+  white-space: nowrap;
+}
+
 /* The sort buttons are styled as plain header text, so the labels line up with their columns */
 .btn-sort {
   display: inline-flex;
@@ -462,7 +531,8 @@ th[aria-sort="descending"] .sort-icon {
 
 /* Work item status counts and legend entries that open the jobs dialog */
 .btn-status-jobs,
-.btn-legend {
+.btn-legend,
+.btn-nav {
   background: none;
   border: 0;
   padding: 0;
@@ -479,6 +549,15 @@ th[aria-sort="descending"] .sort-icon {
   font-variant-numeric: tabular-nums;
 }
 
+.btn-nav {
+  color: var(--viz-series-1);
+  text-align: left;
+}
+
+.btn-nav:hover {
+  text-decoration: underline;
+}
+
 .btn-legend {
   display: inline-flex;
   align-items: center;
@@ -491,7 +570,8 @@ th[aria-sort="descending"] .sort-icon {
 }
 
 .btn-status-jobs:focus-visible,
-.btn-legend:focus-visible {
+.btn-legend:focus-visible,
+.btn-nav:focus-visible {
   outline: 2px solid var(--viz-series-1);
   outline-offset: 2px;
 }

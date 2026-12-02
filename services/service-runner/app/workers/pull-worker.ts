@@ -149,6 +149,7 @@ async function _doWork(
     await runQueryCmrFromPull(newWorkItem, maxCmrGranules, workItemLogger) :
     await runServiceFromPull(newWorkItem, workItemLogger);
   workItemLogger.debug('Finished work');
+  newWorkItem.downloads = serviceResponse.downloads;
   if (serviceResponse.scrollID) {
     newWorkItem.scrollID = serviceResponse.scrollID;
     newWorkItem.hits = serviceResponse.hits;

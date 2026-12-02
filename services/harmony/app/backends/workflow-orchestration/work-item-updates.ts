@@ -22,7 +22,7 @@ import WorkItem, {
   maxSortIndexForJobService, updateWorkItemStatus, workItemCountForStep,
 } from '../../models/work-item';
 import { COMPLETED_WORK_ITEM_STATUSES, WorkItemStatus } from '../../models/work-item-interface';
-import WorkItemUpdate from '../../models/work-item-update';
+import WorkItemUpdate, { sanitizeDownloads } from '../../models/work-item-update';
 import WorkflowStep, {
   getWorkflowStepByJobIdStepIndex, updateIsComplete,
 } from '../../models/workflow-steps';
@@ -815,7 +815,10 @@ export async function processWorkItem(
       message_category,
       duration,
       totalItemsSize,
-      outputItemSizes);
+      outputItemSizes,
+      // the time on the pod alone, without the update's time in the queue and processing
+      update.duration > 0 ? update.duration : -1,
+      sanitizeDownloads(update.downloads));
     // Only successful/warning durations go into average_duration and failed ones are tracked
     // separately - canceled work items never have their duration recorded
     const completedDuration = getCompletedWorkItemDuration(status, duration);

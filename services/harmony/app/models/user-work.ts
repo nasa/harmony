@@ -8,6 +8,7 @@ import {
 } from './user-work-history';
 import WorkItem from './work-item';
 import { WorkItemStatus } from './work-item-interface';
+import { collectionKey, collectionKeyIncludes } from './work-items-stats';
 import db, { Transaction } from '../util/db';
 
 // Expected runtime (in ms) assumed for in-progress work with no measured duration yet, used only
@@ -801,15 +802,58 @@ export interface LiveWork {
   readyDefaultEstimateCount: number;
 }
 
-// A LiveWork for a service, user, or both
+// A LiveWork for a service, user, service chain, collection, or a combination of them
 export interface LiveWorkRow extends LiveWork {
   service_id?: string;
   username?: string;
+  service_chain?: string;
+  collection?: string;
+}
+
+// The columns live work can be grouped by. service_chain (the job's service_name) and collection
+// (see collectionKey) come from the job of each user_work row.
+export type LiveWorkGroup = 'service_id' | 'username' | 'service_chain' | 'collection';
+
+// Optional constraints on the live work included
+export interface LiveWorkFilters {
+  serviceIDs?: string[];
+  username?: string;
+  serviceChain?: string;
+  // a collection concept ID - matches jobs with that collection among their collections
+  collection?: string;
+}
+
+// The most job IDs looked up per query
+const JOB_LOOKUP_BATCH_SIZE = 500;
+
+/**
+ * Gets the service chain and collection key of each of the given jobs
+ *
+ * @param tx - The database transaction
+ * @param jobIDs - The jobs
+ * @returns the service chain and collection of each job, by job ID
+ */
+async function getJobDimensions(
+  tx: Transaction, jobIDs: string[],
+): Promise<Map<string, { serviceChain: string, collection: string }>> {
+  const result = new Map<string, { serviceChain: string, collection: string }>();
+  for (let i = 0; i < jobIDs.length; i += JOB_LOOKUP_BATCH_SIZE) {
+    const jobs = await tx('jobs')
+      .select('jobID', 'service_name', 'collectionIds')
+      .whereIn('jobID', jobIDs.slice(i, i + JOB_LOOKUP_BATCH_SIZE));
+    for (const job of jobs) {
+      result.set(job.jobID, { serviceChain: job.service_name ?? '', collection: collectionKey(job.collectionIds) });
+    }
+  }
+  return result;
 }
 
 /**
- * Gets the work queued or running right now, grouped by service and/or user. This reads only the
- * user_work table, which only has rows for active work, so it stays cheap regardless of history.
+ * Gets the work queued or running right now, grouped by service, user, service chain, and/or
+ * collection. This reads only the user_work table (and, to group or filter by service chain or
+ * collection, the jobs of its rows), which only has rows for active work, so it stays cheap
+ * regardless of history. Rows grouped by service chain or collection may repeat a group (one row
+ * per job), so callers combine rows by their group.
  *
  * @param tx - The database transaction
  * @param groupBy - The columns to group by
@@ -818,12 +862,16 @@ export interface LiveWorkRow extends LiveWork {
  */
 export async function getLiveWork(
   tx: Transaction,
-  groupBy: ('service_id' | 'username')[],
-  filters: { serviceIDs?: string[], username?: string } = {},
+  groupBy: LiveWorkGroup[],
+  filters: LiveWorkFilters = {},
 ): Promise<LiveWorkRow[]> {
+  const byJob = groupBy.includes('service_chain') || groupBy.includes('collection')
+    || filters.serviceChain !== undefined || filters.collection !== undefined;
+  const columns = groupBy.filter((c) => c === 'service_id' || c === 'username');
+  const sqlGroupBy = byJob ? [...columns, 'job_id'] : columns;
   const query = tx(UserWork.table)
     .select(
-      ...groupBy,
+      ...sqlGroupBy,
       tx.raw('SUM(ready_count) AS ready'),
       tx.raw('SUM(running_count) AS running'),
       tx.raw('MIN(CASE WHEN ready_count > 0 THEN last_worked END) AS oldest_ready_last_worked'),
@@ -832,7 +880,7 @@ export async function getLiveWork(
         [DEFAULT_EXPECTED_DURATION_MS]),
       tx.raw(`SUM(CASE WHEN ${EFFECTIVE_DURATION_SQL} IS NULL THEN ready_count ELSE 0 END) AS ready_default_estimate_count`),
     )
-    .groupBy(groupBy);
+    .groupBy(sqlGroupBy);
   if (filters.serviceIDs) {
     query.whereIn('service_id', filters.serviceIDs);
   }
@@ -840,7 +888,9 @@ export async function getLiveWork(
     query.where('username', filters.username);
   }
   const rows = await query;
-  return rows.map((r) => {
+  const jobs = byJob ? await getJobDimensions(tx, [...new Set(rows.map((r) => r.job_id as string))]) : null;
+  const result: LiveWorkRow[] = [];
+  for (const r of rows) {
     const oldest = r.oldest_ready_last_worked;
     const row: LiveWorkRow = {
       ready: Number(r.ready ?? 0),
@@ -850,9 +900,25 @@ export async function getLiveWork(
       readyEstimateMs: Number(r.ready_estimate_ms ?? 0),
       readyDefaultEstimateCount: Number(r.ready_default_estimate_count ?? 0),
     };
-    for (const column of groupBy) {
+    for (const column of columns) {
       row[column] = r[column];
     }
-    return row;
-  });
+    if (jobs) {
+      const job = jobs.get(r.job_id) ?? { serviceChain: '', collection: '' };
+      if (filters.serviceChain !== undefined && job.serviceChain !== filters.serviceChain) {
+        continue;
+      }
+      if (filters.collection !== undefined && !collectionKeyIncludes(job.collection, filters.collection)) {
+        continue;
+      }
+      if (groupBy.includes('service_chain')) {
+        row.service_chain = job.serviceChain;
+      }
+      if (groupBy.includes('collection')) {
+        row.collection = job.collection;
+      }
+    }
+    result.push(row);
+  }
+  return result;
 }

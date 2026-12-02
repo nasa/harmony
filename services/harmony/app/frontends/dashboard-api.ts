@@ -4,15 +4,18 @@ import { LRUCache } from 'lru-cache';
 import { sanitizeImage } from '@harmony/util/string';
 
 import { DashboardQueues, getSystemQueueMetrics } from './dashboard';
+import { getDashboardPods } from './dashboard-pods';
 import {
-  bucketCount, estimatePercentile, getFailureCategories, getJobsWithWorkItemStatus, getJobTotals,
-  getLongestRunningJobs, getServiceIdsInRange, getServiceSeries, getServiceTotals, getStatsLastUpdated, getStatusSeries,
-  getUserSeries, getUserTotals, JobTotals, MAX_SPARKLINE_BUCKETS, MS_PER_MINUTE, previousRange, resolveRange,
-  StatsRange, withMaxBuckets, WorkItemMetrics,
+  bucketCount, Dimension, DimensionTotals, DownloadTotals, estimatePercentile, getDimensionTotals,
+  getDownloadTotals, getFailureCategories, getJobsWithWorkItemStatus, getJobTotals,
+  getLongestRunningJobs, getServiceIdsInRange, getServiceSeries, getServiceTotals, getStatsLastUpdated,
+  getStatusSeries, getTopCollections, hasDimensionFilters, JobTotals, MAX_SPARKLINE_BUCKETS, ServiceStatusTotals,
+  MS_PER_MINUTE, previousRange, resolveRange, StatsFilters, StatsRange, withMaxBuckets, WorkItemMetrics,
 } from '../models/dashboard-stats';
 import HarmonyRequest from '../models/harmony-request';
-import { DEFAULT_EXPECTED_DURATION_MS, getLiveWork, LiveWork, LiveWorkRow } from '../models/user-work';
-import { DURATION_BUCKET_UPPER_BOUNDS_MS } from '../models/work-items-stats';
+import { getServiceNames } from '../models/services';
+import { DEFAULT_EXPECTED_DURATION_MS, getLiveWork, LiveWork, LiveWorkGroup, LiveWorkRow } from '../models/user-work';
+import { DURATION_BUCKET_UPPER_BOUNDS_MS, JOB_DURATION_BUCKET_UPPER_BOUNDS_MS } from '../models/work-items-stats';
 import db, { Transaction } from '../util/db';
 import env from '../util/env';
 import { RequestValidationError } from '../util/errors';
@@ -22,6 +25,9 @@ import { getImageToServiceMap, getServiceName } from '../util/service-images';
 // The JSON API behind the admin dashboard page (/admin/dashboard/api/*). Every response is built
 // from the aggregate stats tables and user_work (see models/dashboard-stats.ts), runs in a read
 // only transaction with a statement timeout, and is cached for DASHBOARD_CACHE_TTL_MS.
+//
+// Work items are broken down by service, user, service chain (the job's service_name - the chain
+// of services configured in services.yml that the job's request was given to), and collection.
 
 // The versions of the dashboard API's response formats. Like /admin/dashboard, requests may pin a
 // version with the version query parameter, and get the current version if they don't. Add a
@@ -39,27 +45,42 @@ type StatusCounts = Record<Status, number>;
 
 const DEFAULT_USER_LIMIT = 25;
 const MAX_USER_LIMIT = 500;
-const MAX_DETAIL_USERS = 25;
+const MAX_DETAIL_ROWS = 25;
 const MAX_FAILURE_CATEGORIES = 15;
 const DEFAULT_RUNNING_JOBS_LIMIT = 10;
 const MAX_RUNNING_JOBS_LIMIT = 100;
 const DEFAULT_STATUS_JOBS_LIMIT = 25;
 const MAX_STATUS_JOBS_LIMIT = 100;
+const MAX_COLLECTIONS = 200;
+const MAX_DOWNLOAD_SITES = 200;
 // running jobs that haven't been updated for this long are counted as stalled
 const STALLED_JOB_MS = 60 * 60 * 1000;
+// The job statuses whose durations are reported as the successful job durations
+const SUCCESSFUL_JOB_STATUSES = ['successful', 'complete_with_errors'];
 
 // A work item summary for a range, for any grouping (the whole system, a service, a user, ...)
 interface WorkItemSummary {
   counts: StatusCounts;
+  // every work item, including canceled ones
   total: number;
+  // the work items that were processed: successful, warning, and failed - not canceled
+  processed: number;
   // successful / (successful + failed) - canceled and warning work items don't count either way
   successRate: number | null;
+  // successful and warning work items per minute - failed and canceled ones produced no output
   throughputPerMinute: number;
+  // the total duration: from when the service pod pulled the work item to when its update was
+  // processed, so including the time the update waited in the update queue
   avgDurationMs: number | null;
   // only available for service level stats, which have duration histograms
   p50DurationMs?: number | null;
   p95DurationMs?: number | null;
   maxDurationMs: number | null;
+  // the time the service pod reported spending on the work item, and the average of the rest of
+  // the total duration (communicating with the pod, the update queue, and processing the update)
+  avgPodDurationMs: number | null;
+  maxPodDurationMs: number | null;
+  avgOverheadMs: number | null;
   // the summed duration of every work item with a duration - a proxy for the compute time used
   computeMs: number;
   // retry attempts by every work item, including failed ones that used up their retries
@@ -84,16 +105,30 @@ interface LiveWorkSummary {
   // completed then, per ms - i.e. the average number of work items in progress at once
   recentComputeRate: number;
   // the estimated wall clock time to clear the backlog at the recent compute throughput: 0 with no
-  // backlog, and null with a backlog but no recent throughput to estimate from
+  // backlog, and null with a backlog but no recent throughput to estimate from. For work spanning
+  // several services, the longest of the services' estimates - see summarizeLiveAcrossServices.
   backlogClearEstimateMs: number | null;
+}
+
+// The finished jobs of a mode (sync or async) for a range
+interface JobModeSummary {
+  count: number;
+  avgDurationMs: number | null;
+  maxDurationMs: number | null;
+  // estimated from the job duration histogram
+  p50DurationMs: number | null;
+  p95DurationMs: number | null;
+  // the jobs that produced output (successful or complete_with_errors) - failed and canceled jobs
+  // can run for a long time before failing or being canceled, which skews the overall average
+  successful: { count: number, avgDurationMs: number | null };
 }
 
 // A finished job summary for a range
 interface JobSummary {
   counts: Record<string, number>;
   total: number;
-  sync: { count: number, avgDurationMs: number | null, maxDurationMs: number | null };
-  async: { count: number, avgDurationMs: number | null, maxDurationMs: number | null };
+  sync: JobModeSummary;
+  async: JobModeSummary;
   granules: number;
   inputSizeMb: number;
   outputSizeMb: number;
@@ -292,6 +327,9 @@ interface AccumulatedMetrics {
   durationCount: number;
   sumDuration: number;
   maxDuration: number;
+  podDurationCount: number;
+  sumPodDuration: number;
+  maxPodDuration: number;
   retries: number;
   successfulRetries: number;
   itemsSize: number;
@@ -307,8 +345,8 @@ interface AccumulatedMetrics {
  */
 function accumulateMetrics(rows: (WorkItemMetrics & { status: string })[]): AccumulatedMetrics {
   const result: AccumulatedMetrics = {
-    counts: emptyCounts(), durationCount: 0, sumDuration: 0, maxDuration: 0, retries: 0,
-    successfulRetries: 0, itemsSize: 0,
+    counts: emptyCounts(), durationCount: 0, sumDuration: 0, maxDuration: 0, podDurationCount: 0,
+    sumPodDuration: 0, maxPodDuration: 0, retries: 0, successfulRetries: 0, itemsSize: 0,
   };
   for (const row of rows) {
     if ((STATUSES as readonly string[]).includes(row.status)) {
@@ -317,6 +355,9 @@ function accumulateMetrics(rows: (WorkItemMetrics & { status: string })[]): Accu
     result.durationCount += row.duration_count;
     result.sumDuration += row.sum_duration_ms;
     result.maxDuration = Math.max(result.maxDuration, row.max_duration_ms);
+    result.podDurationCount += row.pod_duration_count ?? 0;
+    result.sumPodDuration += row.sum_pod_duration_ms ?? 0;
+    result.maxPodDuration = Math.max(result.maxPodDuration, row.max_pod_duration_ms ?? 0);
     result.retries += row.retry_count;
     if (row.status === 'successful') {
       result.successfulRetries += row.retry_count;
@@ -330,6 +371,25 @@ function accumulateMetrics(rows: (WorkItemMetrics & { status: string })[]): Accu
     }
   }
   return result;
+}
+
+/**
+ * Gets the average duration of accumulated metrics, and the average of the pod's part of it
+ *
+ * @param m - the metrics
+ * @returns the averages, null where there are no durations
+ */
+function averageDurations(m: AccumulatedMetrics): {
+  avgDurationMs: number | null, avgPodDurationMs: number | null, avgOverheadMs: number | null
+} {
+  const avgDurationMs = m.durationCount > 0 ? Math.round(m.sumDuration / m.durationCount) : null;
+  const avgPodDurationMs = m.podDurationCount > 0 ? Math.round(m.sumPodDuration / m.podDurationCount) : null;
+  return {
+    avgDurationMs,
+    avgPodDurationMs,
+    avgOverheadMs: avgDurationMs !== null && avgPodDurationMs !== null
+      ? Math.max(0, avgDurationMs - avgPodDurationMs) : null,
+  };
 }
 
 /**
@@ -348,10 +408,12 @@ function summarizeWorkItems(
   const summary: WorkItemSummary = {
     counts: m.counts,
     total,
+    processed: m.counts.successful + m.counts.warning + m.counts.failed,
     successRate: successRate(m.counts),
-    throughputPerMinute: total / (elapsedMs(range, now) / 60_000),
-    avgDurationMs: m.durationCount > 0 ? Math.round(m.sumDuration / m.durationCount) : null,
+    throughputPerMinute: (m.counts.successful + m.counts.warning) / (elapsedMs(range, now) / 60_000),
+    ...averageDurations(m),
     maxDurationMs: m.durationCount > 0 ? m.maxDuration : null,
+    maxPodDurationMs: m.podDurationCount > 0 ? m.maxPodDuration : null,
     computeMs: m.sumDuration,
     retries: m.retries,
     successfulRetries: m.successfulRetries,
@@ -377,10 +439,10 @@ function summarizeJobs(rows: JobTotals[]): JobSummary {
   const counts: Record<string, number> = {
     successful: 0, complete_with_errors: 0, failed: 0, canceled: 0,
   };
-  const modes = {
-    sync: { count: 0, sum: 0, max: 0 },
-    async: { count: 0, sum: 0, max: 0 },
-  };
+  const newMode = (): { count: number, sum: number, max: number, buckets: number[], okCount: number, okSum: number } => ({
+    count: 0, sum: 0, max: 0, buckets: JOB_DURATION_BUCKET_UPPER_BOUNDS_MS.map(() => 0).concat([0]), okCount: 0, okSum: 0,
+  });
+  const modes = { sync: newMode(), async: newMode() };
   let granules = 0;
   let inputSize = 0;
   let outputSize = 0;
@@ -390,14 +452,24 @@ function summarizeJobs(rows: JobTotals[]): JobSummary {
     mode.count += row.count;
     mode.sum += row.sum_duration_ms;
     mode.max = Math.max(mode.max, row.max_duration_ms);
+    row.buckets?.forEach((b, i) => { mode.buckets[i] += b; });
+    if (SUCCESSFUL_JOB_STATUSES.includes(row.status)) {
+      mode.okCount += row.count;
+      mode.okSum += row.sum_duration_ms;
+    }
     granules += row.sum_granules;
     inputSize += row.sum_input_size;
     outputSize += row.sum_output_size;
   }
-  const modeSummary = (m: { count: number, sum: number, max: number }): JobSummary['sync'] => ({
+  const modeSummary = (m: ReturnType<typeof newMode>): JobModeSummary => ({
     count: m.count,
     avgDurationMs: m.count > 0 ? Math.round(m.sum / m.count) : null,
     maxDurationMs: m.count > 0 ? m.max : null,
+    // rows aggregated before the job duration histogram existed have no buckets, so the
+    // percentiles cover only the jobs that have them
+    p50DurationMs: estimatePercentile(m.buckets, m.max, 0.5, JOB_DURATION_BUCKET_UPPER_BOUNDS_MS),
+    p95DurationMs: estimatePercentile(m.buckets, m.max, 0.95, JOB_DURATION_BUCKET_UPPER_BOUNDS_MS),
+    successful: { count: m.okCount, avgDurationMs: m.okCount > 0 ? Math.round(m.okSum / m.okCount) : null },
   });
   return {
     counts,
@@ -436,12 +508,13 @@ function computeOf(rows: WorkItemMetrics[] | undefined): number {
 }
 
 /**
- * Combines live work rows, and estimates how long their backlog takes to clear
+ * Combines live work rows of a single service, and estimates how long their backlog takes to clear
+ * at the service's recent throughput
  *
  * @param rows - the rows
  * @param now - the current time
  * @param recentComputeMs - the compute time of the work items completed in the throughput window
- * for the same grouping (service, user, both, or everything) as the rows
+ * for the same grouping as the rows
  * @returns the combined live work
  */
 function summarizeLiveWork(rows: LiveWork[], now: Date, recentComputeMs: number): LiveWorkSummary {
@@ -498,6 +571,39 @@ function groupByServiceName<T extends { service_id?: string }>(
 }
 
 /**
+ * Combines live work rows that may span several services. Each service works off its own backlog
+ * on its own pods at its own throughput, in parallel with the others, so the backlog as a whole
+ * clears when the slowest service's does: the estimate is the longest of the services' estimates
+ * (null if any service with a backlog has no recent throughput to estimate from) - not the
+ * combined backlog over the combined throughput, which a fast service would make look quicker
+ * than the slowest service alone.
+ *
+ * @param rows - the rows, each with a service_id
+ * @param recent - the stats rows of the work items completed in the throughput window for the same
+ * grouping as the rows, each with a service_id
+ * @param now - the current time
+ * @returns the combined live work
+ */
+function summarizeLiveAcrossServices(
+  rows: LiveWorkRow[], recent: (WorkItemMetrics & { service_id?: string })[], now: Date,
+): LiveWorkSummary {
+  const imageToServiceMap = getImageToServiceMap();
+  const recentByService = groupByServiceName(recent, imageToServiceMap);
+  const summary = summarizeLiveWork(rows, now, computeOf(recent));
+  let clear: number | null = 0;
+  for (const [name, serviceRows] of groupByServiceName(rows, imageToServiceMap)) {
+    const service = summarizeLiveWork(serviceRows, now, computeOf(recentByService.get(name)));
+    if (service.backlogClearEstimateMs === null) {
+      clear = null;
+      break;
+    }
+    clear = Math.max(clear, service.backlogClearEstimateMs);
+  }
+  summary.backlogClearEstimateMs = clear;
+  return summary;
+}
+
+/**
  * Groups rows by a key
  *
  * @param rows - the rows
@@ -529,11 +635,13 @@ function buildStatusSeries(
   const byBucket = groupBy(rows, (r) => String(r.bucket));
   return Array.from({ length: bucketCount(range) }, (_, i) => {
     const m = accumulateMetrics(byBucket.get(String(i)) ?? []);
+    const { avgDurationMs, avgPodDurationMs } = averageDurations(m);
     return {
       t: new Date(range.start.getTime() + i * range.bucketMs).toISOString(),
       ...m.counts,
       computeMs: m.sumDuration,
-      avgDurationMs: m.durationCount > 0 ? Math.round(m.sumDuration / m.durationCount) : null,
+      avgDurationMs,
+      avgPodDurationMs,
       p95DurationMs: m.buckets ? estimatePercentile(m.buckets, m.maxDuration, 0.95) : null,
     };
   });
@@ -569,177 +677,7 @@ function workflowUiLinkForUser(username: string): string {
 }
 
 /**
- * Gets the dashboard's overall summary: system wide work item totals with period over period
- * comparison, a time series, the duration histogram, each service's stats and live work, finished
- * job stats, system queue sizes, and how fresh the stats are.
- *
- * @param query - the query parameters, with lower cased keys
- * @returns the summary
- */
-async function buildSummary(query: Record<string, unknown>): Promise<object> {
-  const now = new Date();
-  const range = parseRange(query, now);
-  const previous = previousRange(range, now, env.workItemsStatsMinuteRetentionDays);
-  const sparkRange = withMaxBuckets(range, MAX_SPARKLINE_BUCKETS);
-
-  const [data, queues] = await Promise.all([
-    readOnly(async (trx) => ({
-      totals: await getServiceTotals(trx, range),
-      previousTotals: await getServiceTotals(trx, previous),
-      series: await getStatusSeries(trx, range),
-      sparks: await getServiceSeries(trx, sparkRange),
-      jobs: await getJobTotals(trx, range, false),
-      previousJobs: await getJobTotals(trx, previous, false),
-      live: await getLiveWork(trx, ['service_id']),
-      recent: await getServiceTotals(trx, throughputRange(now)),
-      lastUpdated: await getStatsLastUpdated(trx),
-    })),
-    getSystemQueueMetrics() as Promise<DashboardQueues>,
-  ]);
-
-  const imageToServiceMap = getImageToServiceMap();
-  const totalsByService = groupByServiceName(data.totals, imageToServiceMap);
-  const previousByService = groupByServiceName(data.previousTotals, imageToServiceMap);
-  const sparksByService = groupByServiceName(data.sparks, imageToServiceMap);
-  const liveByService = groupByServiceName(data.live, imageToServiceMap);
-  const recentByService = groupByServiceName(data.recent, imageToServiceMap);
-  const sparkBuckets = bucketCount(sparkRange);
-
-  const names = new Set<string>([
-    ...Object.values(imageToServiceMap), ...totalsByService.keys(), ...liveByService.keys(),
-  ]);
-  const services = [...names].map((name) => {
-    const summary = summarizeWorkItems(totalsByService.get(name) ?? [], range, now);
-    const live = summarizeLiveWork(liveByService.get(name) ?? [], now, computeOf(recentByService.get(name)));
-    const spark = Array.from({ length: sparkBuckets }, () => 0);
-    const sparkFailed = Array.from({ length: sparkBuckets }, () => 0);
-    for (const row of sparksByService.get(name) ?? []) {
-      spark[row.bucket] += row.count;
-      if (row.status === 'failed') {
-        sparkFailed[row.bucket] += row.count;
-      }
-    }
-    return {
-      name,
-      ...summary,
-      previousSuccessRate: summarizeWorkItems(previousByService.get(name) ?? [], previous, now).successRate,
-      previousTotal: summarizeWorkItems(previousByService.get(name) ?? [], previous, now).total,
-      live,
-      spark,
-      sparkFailed,
-      isIdle: summary.total === 0 && live.ready === 0 && live.running === 0,
-    };
-  }).sort((a, b) => (b.live.ready + b.live.running) - (a.live.ready + a.live.running)
-    || b.total - a.total || a.name.localeCompare(b.name));
-
-  const { lastUpdated } = data;
-  return {
-    generatedAt: now.toISOString(),
-    statsLastUpdated: lastUpdated?.toISOString() ?? null,
-    statsAgeMs: lastUpdated ? Math.max(0, now.getTime() - lastUpdated.getTime()) : null,
-    range: rangeJson(range),
-    previousRange: rangeJson(previous),
-    sparkBucketMs: sparkRange.bucketMs,
-    totals: summarizeWorkItems(data.totals, range, now),
-    previousTotals: summarizeWorkItems(data.previousTotals, previous, now),
-    live: summarizeLiveWork(data.live, now, computeOf(data.recent)),
-    // the duration assumed for backlog work items with no duration to estimate from
-    defaultBacklogEstimateMs: DEFAULT_EXPECTED_DURATION_MS,
-    // the window the recent throughput (to estimate how long backlogs take to clear) is measured over
-    throughputWindowMs: THROUGHPUT_WINDOW_MS,
-    series: buildStatusSeries(data.series, range),
-    histogram: buildHistogram(data.totals),
-    services,
-    jobs: summarizeJobs(data.jobs),
-    previousJobs: summarizeJobs(data.previousJobs),
-    queues,
-  };
-}
-
-/**
- * Gets the details of a service: its work item totals with period over period comparison, a time
- * series, its duration histogram, its stats by image (version), its failure message categories,
- * the users with the most work for it, and its live work by user.
- *
- * @param serviceName - the service name
- * @param query - the query parameters, with lower cased keys
- * @returns the details
- */
-async function buildServiceDetails(serviceName: string, query: Record<string, unknown>): Promise<object> {
-  const now = new Date();
-  const range = parseRange(query, now);
-  const previous = previousRange(range, now, env.workItemsStatsMinuteRetentionDays);
-  const imageToServiceMap = getImageToServiceMap();
-  const isService = (id: string): boolean => getServiceName(imageToServiceMap, id) === serviceName;
-
-  const data = await readOnly(async (trx) => {
-    const liveRows = (await getLiveWork(trx, ['service_id', 'username'])).filter((r) => isService(r.service_id));
-    const ids = [...new Set([
-      ...(await getServiceIdsInRange(trx, range)).filter(isService),
-      ...(await getServiceIdsInRange(trx, previous)).filter(isService),
-      ...liveRows.map((r) => r.service_id),
-    ])];
-    if (ids.length === 0) {
-      return {
-        liveRows, totals: [], previousTotals: [], series: [], failures: [], users: [], recentUsers: [],
-      };
-    }
-    const filters = { serviceIDs: ids };
-    return {
-      liveRows,
-      recentUsers: await getUserTotals(trx, throughputRange(now), false, filters),
-      totals: await getServiceTotals(trx, range, filters),
-      previousTotals: await getServiceTotals(trx, previous, filters),
-      series: await getStatusSeries(trx, range, filters),
-      failures: await getFailureCategories(trx, range, filters),
-      users: await getUserTotals(trx, range, false, filters),
-    };
-  });
-
-  // the images are sanitized (as in the workflow UI) so they don't expose the ECR account
-  const images = [...groupBy(data.totals, (r) => sanitizeImage(r.service_id)).entries()].map(([image, rows]) => ({
-    image, ...summarizeWorkItems(rows, range, now),
-  })).sort((a, b) => b.total - a.total);
-
-  const failureCategories = [...groupBy(data.failures, (r) => `${r.status}\n${r.message_category}`).values()]
-    .map((rows) => ({
-      status: rows[0].status,
-      messageCategory: rows[0].message_category || null,
-      count: rows.reduce((sum, r) => sum + r.count, 0),
-    }))
-    .sort((a, b) => b.count - a.count)
-    .slice(0, MAX_FAILURE_CATEGORIES);
-
-  const liveByUser = groupBy(data.liveRows as LiveWorkRow[], (r) => r.username);
-  const usersByName = groupBy(data.users, (r) => r.username);
-  const recentByUser = groupBy(data.recentUsers, (r) => r.username);
-  const usernames = new Set([...usersByName.keys(), ...liveByUser.keys()]);
-  const users = [...usernames].map((username) => ({
-    username,
-    ...summarizeWorkItems(usersByName.get(username) ?? [], range, now),
-    live: summarizeLiveWork(liveByUser.get(username) ?? [], now, computeOf(recentByUser.get(username))),
-  })).sort((a, b) => b.computeMs - a.computeMs || b.total - a.total || b.live.ready - a.live.ready)
-    .slice(0, MAX_DETAIL_USERS);
-
-  return {
-    service: serviceName,
-    generatedAt: now.toISOString(),
-    range: rangeJson(range),
-    previousRange: rangeJson(previous),
-    totals: summarizeWorkItems(data.totals, range, now),
-    previousTotals: summarizeWorkItems(data.previousTotals, previous, now),
-    // the user level stats of a service add up to its service level stats
-    live: summarizeLiveWork(data.liveRows, now, computeOf(data.recentUsers)),
-    series: buildStatusSeries(data.series, range),
-    histogram: buildHistogram(data.totals),
-    images,
-    failureCategories,
-    users,
-  };
-}
-
-/**
- * Parses an optional name query parameter (a service or user)
+ * Parses an optional name query parameter (a service, user, service chain, ...)
  *
  * @param value - the parameter value
  * @param name - the parameter name
@@ -757,45 +695,430 @@ function parseName(value: unknown, name: string): string | undefined {
   return result;
 }
 
-// A row of the users table
-interface UserRow extends WorkItemSummary {
-  username: string;
-  jobs: JobSummary;
+// What a request is scoped to by its service, user, chain, and collection query parameters
+interface Scope {
+  service?: string;
+  user?: string;
+  chain?: string;
+  collection?: string;
+}
+
+/**
+ * Parses the scope query parameters
+ *
+ * @param query - the query parameters, with lower cased keys
+ * @returns the scope
+ * @throws RequestValidationError if a parameter is invalid
+ */
+function parseScope(query: Record<string, unknown>): Scope {
+  return {
+    service: parseName(query.service, 'service'),
+    user: parseName(query.user, 'user'),
+    chain: parseName(query.chain, 'chain'),
+    collection: parseName(query.collection, 'collection'),
+  };
+}
+
+/**
+ * Gets the IDs (images) of a service with stats in any of the given ranges or live work
+ *
+ * @param trx - the transaction
+ * @param service - the service name
+ * @param ranges - the ranges
+ * @returns the service IDs
+ */
+async function serviceIdsFor(trx: Transaction, service: string, ranges: StatsRange[]): Promise<string[]> {
+  const imageToServiceMap = getImageToServiceMap();
+  const isService = (id: string): boolean => getServiceName(imageToServiceMap, id) === service;
+  const ids = new Set<string>();
+  for (const range of ranges) {
+    for (const id of (await getServiceIdsInRange(trx, range)).filter(isService)) {
+      ids.add(id);
+    }
+  }
+  for (const row of await getLiveWork(trx, ['service_id'])) {
+    if (isService(row.service_id)) {
+      ids.add(row.service_id);
+    }
+  }
+  return [...ids];
+}
+
+/**
+ * Builds the stats filters for a scope, resolving its service to service IDs
+ *
+ * @param trx - the transaction
+ * @param scope - the scope
+ * @param ranges - the ranges the service's IDs are looked for in
+ * @returns the filters, or null if the scope has a service with no stats or live work (so there is
+ * nothing to report)
+ */
+async function filtersFor(trx: Transaction, scope: Scope, ranges: StatsRange[]): Promise<StatsFilters | null> {
+  const filters: StatsFilters = {
+    username: scope.user, serviceChain: scope.chain, collection: scope.collection,
+  };
+  if (scope.service !== undefined) {
+    filters.serviceIDs = await serviceIdsFor(trx, scope.service, ranges);
+    if (filters.serviceIDs.length === 0) {
+      return null;
+    }
+  }
+  return filters;
+}
+
+/**
+ * Gets the filters for job stats, which aren't kept by service
+ *
+ * @param filters - the filters
+ * @returns the filters without the service
+ */
+function jobFilters(filters: StatsFilters): StatsFilters {
+  const result = { ...filters };
+  delete result.serviceIDs;
+  return result;
+}
+
+// The work items, live work, and recent throughput read to break work down by a dimension
+interface BreakdownData {
+  totals: DimensionTotals[];
+  live: LiveWorkRow[];
+  recent: DimensionTotals[];
+}
+
+/**
+ * Reads what's needed to break work down by a dimension
+ *
+ * @param trx - the transaction
+ * @param dimension - the dimension
+ * @param range - the range
+ * @param now - the current time
+ * @param filters - constraints on the work
+ * @returns the data
+ */
+async function loadBreakdown(
+  trx: Transaction, dimension: Dimension, range: StatsRange, now: Date, filters: StatsFilters,
+): Promise<BreakdownData> {
+  const withService: Dimension[] = dimension === 'service_id' ? ['service_id'] : [dimension, 'service_id'];
+  return {
+    totals: await getDimensionTotals(trx, range, [dimension], filters),
+    live: await getLiveWork(trx, withService as LiveWorkGroup[], filters),
+    recent: await getDimensionTotals(trx, throughputRange(now), withService, filters),
+  };
+}
+
+// A row of a breakdown: the work for one service, user, chain, or collection
+interface BreakdownRow extends WorkItemSummary {
+  name: string;
   live: LiveWorkSummary;
 }
 
-// The columns the users table can be sorted by (the dashboard's column keys), each getting the
-// value to sort by. Missing values (e.g. no success rate) sort as -1, i.e. last when descending.
-const USER_SORTS: Record<string, (u: UserRow) => number | string> = {
-  username: (u) => u.username,
+/**
+ * Breaks work down by a dimension
+ *
+ * @param dimension - the dimension
+ * @param data - the data read by loadBreakdown
+ * @param range - the range
+ * @param now - the current time
+ * @returns the rows, the ones with the most compute time first
+ */
+function buildBreakdown(
+  dimension: Dimension, data: BreakdownData | null, range: StatsRange, now: Date,
+): BreakdownRow[] {
+  if (!data) {
+    return [];
+  }
+  const imageToServiceMap = getImageToServiceMap();
+  const keyOf = <T extends { service_id?: string, username?: string, service_chain?: string, collection?: string }>(
+    r: T): string => (dimension === 'service_id' ? getServiceName(imageToServiceMap, r.service_id) : (r[dimension] ?? ''));
+  const totalsByKey = groupBy(data.totals, keyOf);
+  const liveByKey = groupBy(data.live, keyOf);
+  const recentByKey = groupBy(data.recent, keyOf);
+  const keys = new Set([...totalsByKey.keys(), ...liveByKey.keys()]);
+  return [...keys].map((name) => ({
+    name,
+    ...summarizeWorkItems(totalsByKey.get(name) ?? [], range, now),
+    live: summarizeLiveAcrossServices(liveByKey.get(name) ?? [], recentByKey.get(name) ?? [], now),
+  })).sort((a, b) => b.computeMs - a.computeMs || b.processed - a.processed
+    || (b.live.ready + b.live.running) - (a.live.ready + a.live.running) || a.name.localeCompare(b.name))
+    .slice(0, MAX_DETAIL_ROWS);
+}
+
+// A row of the services table
+interface ServiceRow extends WorkItemSummary {
+  name: string;
+  previousSuccessRate: number | null;
+  previousTotal: number;
+  previousProcessed: number;
+  live: LiveWorkSummary;
+  spark: number[];
+  sparkFailed: number[];
+  isIdle: boolean;
+}
+
+/**
+ * Builds a row for each service with work in a range or live work, optionally only the work of a
+ * user, service chain, and/or collection
+ *
+ * @param trx - the transaction
+ * @param range - the range
+ * @param previous - the previous range, for comparison
+ * @param now - the current time
+ * @param filters - constraints on the work
+ * @returns the rows, the ones with the most live work first, and the rows read (so callers that also
+ * need them for totals don't query them again)
+ */
+async function loadServiceRows(
+  trx: Transaction, range: StatsRange, previous: StatsRange, now: Date, filters: StatsFilters,
+): Promise<{
+    services: ServiceRow[], totals: ServiceStatusTotals[], previousTotals: ServiceStatusTotals[],
+    live: LiveWorkRow[], recent: ServiceStatusTotals[], sparkBucketMs: number
+  }> {
+  const sparkRange = withMaxBuckets(range, MAX_SPARKLINE_BUCKETS);
+  const filtered = hasDimensionFilters(filters);
+  const totals = await getServiceTotals(trx, range, filters);
+  const previousTotals = await getServiceTotals(trx, previous, filters);
+  const sparks = await getServiceSeries(trx, sparkRange, filters);
+  const live = await getLiveWork(trx, ['service_id'], filters);
+  const recent = await getServiceTotals(trx, throughputRange(now), filters);
+
+  const imageToServiceMap = getImageToServiceMap();
+  const totalsByService = groupByServiceName(totals, imageToServiceMap);
+  const previousByService = groupByServiceName(previousTotals, imageToServiceMap);
+  const sparksByService = groupByServiceName(sparks, imageToServiceMap);
+  const liveByService = groupByServiceName(live, imageToServiceMap);
+  const recentByService = groupByServiceName(recent, imageToServiceMap);
+  const sparkBuckets = bucketCount(sparkRange);
+
+  // unfiltered, every deployed service is listed, even if idle
+  const names = new Set<string>([
+    ...(filtered ? [] : Object.values(imageToServiceMap)), ...totalsByService.keys(), ...liveByService.keys(),
+  ]);
+  const services = [...names].map((name) => {
+    const summary = summarizeWorkItems(totalsByService.get(name) ?? [], range, now);
+    const previousSummary = summarizeWorkItems(previousByService.get(name) ?? [], previous, now);
+    const serviceLive = summarizeLiveWork(liveByService.get(name) ?? [], now, computeOf(recentByService.get(name)));
+    const spark = Array.from({ length: sparkBuckets }, () => 0);
+    const sparkFailed = Array.from({ length: sparkBuckets }, () => 0);
+    for (const row of sparksByService.get(name) ?? []) {
+      // canceled work items aren't part of the trend - a mass cancellation would flatten the rest
+      if (row.status !== 'canceled') {
+        spark[row.bucket] += row.count;
+      }
+      if (row.status === 'failed') {
+        sparkFailed[row.bucket] += row.count;
+      }
+    }
+    return {
+      name,
+      ...summary,
+      previousSuccessRate: previousSummary.successRate,
+      previousTotal: previousSummary.total,
+      previousProcessed: previousSummary.processed,
+      live: serviceLive,
+      spark,
+      sparkFailed,
+      isIdle: summary.total === 0 && serviceLive.ready === 0 && serviceLive.running === 0,
+    };
+  }).sort((a, b) => (b.live.ready + b.live.running) - (a.live.ready + a.live.running)
+    || b.processed - a.processed || a.name.localeCompare(b.name));
+  return { services, totals, previousTotals, live, recent, sparkBucketMs: sparkRange.bucketMs };
+}
+
+/**
+ * Gets the dashboard's overall summary: system wide work item totals with period over period
+ * comparison, a time series, the duration histogram, each service's stats and live work, finished
+ * job stats, system queue sizes, and how fresh the stats are.
+ *
+ * @param query - the query parameters, with lower cased keys
+ * @returns the summary
+ */
+async function buildSummary(query: Record<string, unknown>): Promise<object> {
+  const now = new Date();
+  const range = parseRange(query, now);
+  const previous = previousRange(range, now, env.workItemsStatsMinuteRetentionDays);
+
+  const [data, queues] = await Promise.all([
+    readOnly(async (trx) => ({
+      services: await loadServiceRows(trx, range, previous, now, {}),
+      series: await getStatusSeries(trx, range),
+      jobs: await getJobTotals(trx, range, false),
+      previousJobs: await getJobTotals(trx, previous, false),
+      lastUpdated: await getStatsLastUpdated(trx),
+    })),
+    getSystemQueueMetrics() as Promise<DashboardQueues>,
+  ]);
+
+  const { lastUpdated } = data;
+  return {
+    generatedAt: now.toISOString(),
+    statsLastUpdated: lastUpdated?.toISOString() ?? null,
+    statsAgeMs: lastUpdated ? Math.max(0, now.getTime() - lastUpdated.getTime()) : null,
+    range: rangeJson(range),
+    previousRange: rangeJson(previous),
+    sparkBucketMs: data.services.sparkBucketMs,
+    totals: summarizeWorkItems(data.services.totals, range, now),
+    previousTotals: summarizeWorkItems(data.services.previousTotals, previous, now),
+    live: summarizeLiveAcrossServices(data.services.live, data.services.recent, now),
+    // the duration assumed for backlog work items with no duration to estimate from
+    defaultBacklogEstimateMs: DEFAULT_EXPECTED_DURATION_MS,
+    // the window the recent throughput (to estimate how long backlogs take to clear) is measured over
+    throughputWindowMs: THROUGHPUT_WINDOW_MS,
+    series: buildStatusSeries(data.series, range),
+    histogram: buildHistogram(data.services.totals),
+    services: data.services.services,
+    jobs: summarizeJobs(data.jobs),
+    previousJobs: summarizeJobs(data.previousJobs),
+    queues,
+  };
+}
+
+/**
+ * Gets every service's stats and live work, optionally only the work of a user, service chain,
+ * and/or collection. Unfiltered, the duration percentiles are available (from the service level
+ * stats); filtered they are null, as the user level stats have no duration histograms.
+ *
+ * @param query - the query parameters, with lower cased keys: user, chain, collection, and the
+ * range parameters
+ * @returns the services
+ */
+async function buildServices(query: Record<string, unknown>): Promise<object> {
+  const now = new Date();
+  const range = parseRange(query, now);
+  const previous = previousRange(range, now, env.workItemsStatsMinuteRetentionDays);
+  const scope = parseScope(query);
+  const filters = { username: scope.user, serviceChain: scope.chain, collection: scope.collection };
+  const data = await readOnly((trx) => loadServiceRows(trx, range, previous, now, filters));
+  return {
+    generatedAt: now.toISOString(),
+    range: rangeJson(range),
+    previousRange: rangeJson(previous),
+    sparkBucketMs: data.sparkBucketMs,
+    user: scope.user ?? null,
+    chain: scope.chain ?? null,
+    collection: scope.collection ?? null,
+    services: data.services,
+  };
+}
+
+/**
+ * Gets the details of a service: its work item totals with period over period comparison, a time
+ * series, its duration histogram, its stats by image (version), its failure message categories,
+ * the users and service chains with the most work for it, and its live work. With a user, service
+ * chain, or collection, only that work is included - and the histogram and failure categories,
+ * which aren't kept by those, are not available.
+ *
+ * @param serviceName - the service name
+ * @param query - the query parameters, with lower cased keys
+ * @returns the details
+ */
+async function buildServiceDetails(serviceName: string, query: Record<string, unknown>): Promise<object> {
+  const now = new Date();
+  const range = parseRange(query, now);
+  const previous = previousRange(range, now, env.workItemsStatsMinuteRetentionDays);
+  const scope = { ...parseScope(query), service: serviceName };
+  const filtered = scope.user !== undefined || scope.chain !== undefined || scope.collection !== undefined;
+
+  const data = await readOnly(async (trx) => {
+    const filters = await filtersFor(trx, scope, [range, previous]);
+    if (!filters) {
+      return null;
+    }
+    return {
+      totals: await getServiceTotals(trx, range, filters),
+      previousTotals: await getServiceTotals(trx, previous, filters),
+      series: await getStatusSeries(trx, range, filters),
+      failures: filtered ? [] : await getFailureCategories(trx, range, filters),
+      users: await loadBreakdown(trx, 'username', range, now, filters),
+      chains: await loadBreakdown(trx, 'service_chain', range, now, filters),
+    };
+  });
+
+  // the images are sanitized (as in the workflow UI) so they don't expose the ECR account
+  const images = [...groupBy(data?.totals ?? [], (r) => sanitizeImage(r.service_id)).entries()].map(([image, rows]) => ({
+    image, ...summarizeWorkItems(rows, range, now),
+  })).sort((a, b) => b.total - a.total);
+
+  const failureCategories = filtered ? null : [...groupBy(data?.failures ?? [], (r) => `${r.status}\n${r.message_category}`).values()]
+    .map((rows) => ({
+      status: rows[0].status,
+      messageCategory: rows[0].message_category || null,
+      count: rows.reduce((sum, r) => sum + r.count, 0),
+    }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, MAX_FAILURE_CATEGORIES);
+
+  const users = buildBreakdown('username', data?.users, range, now).map(({ name, ...rest }) => ({ username: name, ...rest }));
+  // a service's live work is all the one service's, so its users' live work adds up to its own
+  const liveRows = data?.users.live ?? [];
+  const recentRows = data?.users.recent ?? [];
+
+  return {
+    service: serviceName,
+    user: scope.user ?? null,
+    chain: scope.chain ?? null,
+    collection: scope.collection ?? null,
+    generatedAt: now.toISOString(),
+    range: rangeJson(range),
+    previousRange: rangeJson(previous),
+    totals: summarizeWorkItems(data?.totals ?? [], range, now),
+    previousTotals: summarizeWorkItems(data?.previousTotals ?? [], previous, now),
+    live: summarizeLiveWork(liveRows, now, computeOf(recentRows)),
+    series: buildStatusSeries(data?.series ?? [], range),
+    histogram: filtered ? null : buildHistogram(data?.totals ?? []),
+    images,
+    failureCategories,
+    users,
+    chains: buildBreakdown('service_chain', data?.chains, range, now),
+  };
+}
+
+// A row of the users or service chains table
+interface DimensionRow extends WorkItemSummary {
+  name: string;
+  // null when the table is filtered to a service, as finished job stats aren't kept by service
+  jobs: JobSummary | null;
+  live: LiveWorkSummary;
+  // whether there was no work in the range and none is queued or running
+  isIdle: boolean;
+}
+
+// The columns the users and service chains tables can be sorted by (the dashboard's column keys),
+// each getting the value to sort by. Missing values (e.g. no success rate) sort as -1, i.e. last
+// when descending.
+const DIMENSION_SORTS: Record<string, (u: DimensionRow) => number | string> = {
+  name: (u) => u.name,
+  // the users table's name column
+  username: (u) => u.name,
   computeMs: (u) => u.computeMs,
-  total: (u) => u.total,
+  total: (u) => u.processed,
   failed: (u) => u.counts.failed,
   successRate: (u) => u.successRate ?? -1,
   retries: (u) => u.retries,
-  jobs: (u) => u.jobs.total,
-  sync: (u) => u.jobs.sync.avgDurationMs ?? -1,
-  async: (u) => u.jobs.async.avgDurationMs ?? -1,
+  avg: (u) => u.avgDurationMs ?? -1,
+  avgPod: (u) => u.avgPodDurationMs ?? -1,
+  jobs: (u) => u.jobs?.total ?? -1,
+  sync: (u) => u.jobs?.sync.avgDurationMs ?? -1,
+  async: (u) => u.jobs?.async.avgDurationMs ?? -1,
   ready: (u) => u.live.ready,
   backlogCompute: (u) => u.live.backlogComputeEstimateMs,
   // a backlog that can't be estimated (no recent throughput) sorts as the longest
   backlogClear: (u) => u.live.backlogClearEstimateMs ?? Number.MAX_SAFE_INTEGER,
   running: (u) => u.live.running,
 };
-const DEFAULT_USER_SORT = 'computeMs';
+const DEFAULT_DIMENSION_SORT = 'computeMs';
 
 /**
- * Parses the sort query parameters of the users table
+ * Parses the sort query parameters of the users or service chains table
  *
- * @param sort - the sort parameter: a key of USER_SORTS (default computeMs)
+ * @param sort - the sort parameter: a key of DIMENSION_SORTS (default computeMs)
  * @param dir - the dir parameter: asc or desc (default desc)
  * @returns the sort
  * @throws RequestValidationError if either parameter is invalid
  */
-function parseUserSort(sort: unknown, dir: unknown): { key: string, dir: 'asc' | 'desc' } {
-  const key = sort === undefined ? DEFAULT_USER_SORT : String(sort);
-  if (!Object.prototype.hasOwnProperty.call(USER_SORTS, key)) {
-    throw new RequestValidationError(`sort must be one of ${Object.keys(USER_SORTS).join(', ')}.`);
+function parseDimensionSort(sort: unknown, dir: unknown): { key: string, dir: 'asc' | 'desc' } {
+  const key = sort === undefined ? DEFAULT_DIMENSION_SORT : String(sort);
+  if (!Object.prototype.hasOwnProperty.call(DIMENSION_SORTS, key)) {
+    throw new RequestValidationError(`sort must be one of ${Object.keys(DIMENSION_SORTS).join(', ')}.`);
   }
   const direction = dir === undefined ? 'desc' : String(dir).toLowerCase();
   if (direction !== 'asc' && direction !== 'desc') {
@@ -805,97 +1128,140 @@ function parseUserSort(sort: unknown, dir: unknown): { key: string, dir: 'asc' |
 }
 
 /**
- * Compares users table rows for a sort. Ties are broken by compute time, then work items, then
- * live work (all descending), then username.
+ * Compares users or service chains table rows for a sort. Ties are broken by compute time, then
+ * work items, then live work (all descending), then name.
  *
  * @param sort - the sort
  * @returns the comparator
  */
-function compareUsers(sort: { key: string, dir: 'asc' | 'desc' }): (a: UserRow, b: UserRow) => number {
-  const valueOf = USER_SORTS[sort.key];
+function compareDimensionRows(sort: { key: string, dir: 'asc' | 'desc' }): (a: DimensionRow, b: DimensionRow) => number {
+  const valueOf = DIMENSION_SORTS[sort.key];
   const sign = sort.dir === 'asc' ? 1 : -1;
   return (a, b): number => {
     const x = valueOf(a);
     const y = valueOf(b);
     const primary = typeof x === 'string' ? x.localeCompare(y as string) : x - (y as number);
-    return sign * primary || b.computeMs - a.computeMs || b.total - a.total
-      || (b.live.ready + b.live.running) - (a.live.ready + a.live.running) || a.username.localeCompare(b.username);
+    return sign * primary || b.computeMs - a.computeMs || b.processed - a.processed
+      || (b.live.ready + b.live.running) - (a.live.ready + a.live.running) || a.name.localeCompare(b.name);
   };
 }
 
 /**
- * Gets the users with work in a range, sorted (by default by compute time - the summed duration of
- * their work items - descending), with their finished job stats and live work. Every user is
- * ranked and only the first limit are returned, so the sort picks which users are returned.
+ * Gets the users or service chains with work in a range, sorted (by default by compute time - the
+ * summed duration of their work items - descending), with their finished job stats and live work.
+ * Every row is ranked and only the first limit are returned, so the sort picks which are returned.
  *
- * Optional query parameters narrow the users: filter to those whose username contains it
- * (ignoring case), and service to those with work items or live work for that service. With a
- * service, the work item stats and live work are only those for the service, but the job stats
- * are still all of the user's jobs - finished job stats aren't kept by service.
+ * Optional query parameters narrow the rows: filter to those whose name contains it (ignoring
+ * case), and service, user, chain, and collection to the work of that service, user, service
+ * chain, and/or collection. With a service the job stats aren't available, as finished job stats
+ * aren't kept by service.
+ *
+ * The service chains also include every service chain configured in services.yml (when not
+ * narrowed to a service, user, or collection), even those with no work. With hideidle=true the
+ * idle rows - no work in the range and none queued or running - are left out before the rows are
+ * limited, and counted in idleHidden.
+ *
+ * @param dimension - username for the users, service_chain for the service chains
+ * @param query - the query parameters, with lower cased keys
+ * @returns the rows, the number of rows before the limit, the number of idle rows left out, and
+ * the sort and scope used
+ */
+async function buildDimensionList(
+  dimension: 'username' | 'service_chain', query: Record<string, unknown>,
+): Promise<{
+    range: StatsRange, now: Date, rows: DimensionRow[], total: number, idleHidden: number, sort: object, scope: Scope
+  }> {
+  const now = new Date();
+  const range = parseRange(query, now);
+  const limit = parseLimit(query.limit, DEFAULT_USER_LIMIT, MAX_USER_LIMIT);
+  const filter = parseName(query.filter, 'filter')?.toLowerCase();
+  const scope = parseScope(query);
+  const sort = parseDimensionSort(query.sort, query.dir);
+  const hideIdle = String(query.hideidle ?? 'false').toLowerCase() === 'true';
+  const unscoped = scope.service === undefined && scope.user === undefined && scope.collection === undefined;
+
+  const data = await readOnly(async (trx) => {
+    const filters = await filtersFor(trx, scope, [range]);
+    if (!filters) {
+      return null;
+    }
+    return {
+      breakdown: await loadBreakdown(trx, dimension, range, now, filters),
+      jobs: scope.service === undefined ? await getJobTotals(trx, range, [dimension], jobFilters(filters)) : null,
+    };
+  });
+
+  const keyOf = <T extends { username?: string, service_chain?: string }>(r: T): string => r[dimension] ?? '';
+  const totalsByKey = groupBy(data?.breakdown.totals ?? [], keyOf);
+  const liveByKey = groupBy(data?.breakdown.live ?? [], keyOf);
+  const recentByKey = groupBy(data?.breakdown.recent ?? [], keyOf);
+  const jobsByKey = groupBy(data?.jobs ?? [], keyOf);
+  const names = new Set([
+    ...(dimension === 'service_chain' && unscoped ? getServiceNames() : []),
+    ...totalsByKey.keys(), ...liveByKey.keys(), ...jobsByKey.keys(),
+  ]);
+  const matching: DimensionRow[] = [...names]
+    .filter((name) => !filter || name.toLowerCase().includes(filter))
+    .map((name) => {
+      const summary = summarizeWorkItems(totalsByKey.get(name) ?? [], range, now);
+      const jobs = data?.jobs ? summarizeJobs(jobsByKey.get(name) ?? []) : null;
+      const live = summarizeLiveAcrossServices(liveByKey.get(name) ?? [], recentByKey.get(name) ?? [], now);
+      return {
+        name, ...summary, jobs, live,
+        isIdle: summary.total === 0 && live.ready === 0 && live.running === 0 && (jobs?.total ?? 0) === 0,
+      };
+    });
+  const rows = (hideIdle ? matching.filter((r) => !r.isIdle) : matching).sort(compareDimensionRows(sort));
+  return {
+    range, now, rows: rows.slice(0, limit), total: rows.length, idleHidden: matching.length - rows.length, sort, scope,
+  };
+}
+
+/**
+ * Gets the users with work in a range - see buildDimensionList
  *
  * @param query - the query parameters, with lower cased keys
  * @returns the users
  */
 async function buildUsers(query: Record<string, unknown>): Promise<object> {
-  const now = new Date();
-  const range = parseRange(query, now);
-  const limit = parseLimit(query.limit, DEFAULT_USER_LIMIT, MAX_USER_LIMIT);
-  const filter = parseName(query.filter, 'filter')?.toLowerCase();
-  const service = parseName(query.service, 'service');
-  const sort = parseUserSort(query.sort, query.dir);
-
-  const data = await readOnly(async (trx) => {
-    let serviceIDs: string[] | undefined;
-    if (service !== undefined) {
-      const imageToServiceMap = getImageToServiceMap();
-      const isService = (id: string): boolean => getServiceName(imageToServiceMap, id) === service;
-      serviceIDs = [...new Set([
-        ...(await getServiceIdsInRange(trx, range)).filter(isService),
-        ...(await getLiveWork(trx, ['service_id'])).map((r) => r.service_id).filter(isService),
-      ])];
-      if (serviceIDs.length === 0) {
-        return { totals: [], jobs: [], live: [], recent: [] };
-      }
-    }
-    return {
-      totals: await getUserTotals(trx, range, false, { serviceIDs }),
-      recent: await getUserTotals(trx, throughputRange(now), false, { serviceIDs }),
-      jobs: await getJobTotals(trx, range, true),
-      live: await getLiveWork(trx, ['username'], { serviceIDs }),
-    };
-  });
-
-  const totalsByUser = groupBy(data.totals, (r) => r.username);
-  const jobsByUser = groupBy(data.jobs, (r) => r.username);
-  const liveByUser = groupBy(data.live, (r) => r.username);
-  const recentByUser = groupBy(data.recent, (r) => r.username);
-  // with a service, only users who used it - not every user with a finished job
-  const usernames = new Set([
-    ...totalsByUser.keys(), ...liveByUser.keys(), ...(service === undefined ? jobsByUser.keys() : []),
-  ]);
-  const users: UserRow[] = [...usernames]
-    .filter((username) => !filter || username.toLowerCase().includes(filter))
-    .map((username) => ({
-      username,
-      ...summarizeWorkItems(totalsByUser.get(username) ?? [], range, now),
-      jobs: summarizeJobs(jobsByUser.get(username) ?? []),
-      live: summarizeLiveWork(liveByUser.get(username) ?? [], now, computeOf(recentByUser.get(username))),
-    }))
-    .sort(compareUsers(sort));
-
+  const { range, now, rows, total, sort, scope } = await buildDimensionList('username', query);
   return {
     generatedAt: now.toISOString(),
     range: rangeJson(range),
-    service: service ?? null,
+    service: scope.service ?? null,
+    chain: scope.chain ?? null,
+    collection: scope.collection ?? null,
     sort,
-    totalUsers: users.length,
-    users: users.slice(0, limit),
+    totalUsers: total,
+    users: rows.map(({ name, ...rest }) => ({ username: name, ...rest })),
   };
 }
 
 /**
- * Gets the details of a user: their work item stats by service, a time series, their finished job
- * stats, and their live work by service.
+ * Gets the service chains configured or with work in a range - see buildDimensionList
+ *
+ * @param query - the query parameters, with lower cased keys
+ * @returns the service chains
+ */
+async function buildChains(query: Record<string, unknown>): Promise<object> {
+  const { range, now, rows, total, idleHidden, sort, scope } = await buildDimensionList('service_chain', query);
+  return {
+    generatedAt: now.toISOString(),
+    range: rangeJson(range),
+    service: scope.service ?? null,
+    user: scope.user ?? null,
+    collection: scope.collection ?? null,
+    sort,
+    totalChains: total,
+    idleHidden,
+    chains: rows,
+  };
+}
+
+/**
+ * Gets the details of a user: their work item stats by service and service chain, a time series,
+ * their finished job stats, and their live work. With a service chain or collection, only that
+ * work is included.
  *
  * @param username - the user
  * @param query - the query parameters, with lower cased keys
@@ -904,37 +1270,221 @@ async function buildUsers(query: Record<string, unknown>): Promise<object> {
 async function buildUserDetails(username: string, query: Record<string, unknown>): Promise<object> {
   const now = new Date();
   const range = parseRange(query, now);
-  const filters = { username };
+  const scope = parseScope(query);
+  const filters: StatsFilters = { username, serviceChain: scope.chain, collection: scope.collection };
 
   const data = await readOnly(async (trx) => ({
-    totals: await getUserTotals(trx, range, true, filters),
-    series: await getUserSeries(trx, range, username),
+    services: await loadBreakdown(trx, 'service_id', range, now, filters),
+    chains: await loadBreakdown(trx, 'service_chain', range, now, filters),
+    series: await getStatusSeries(trx, range, filters),
     jobs: await getJobTotals(trx, range, true, filters),
-    live: await getLiveWork(trx, ['service_id'], filters),
-    recent: await getUserTotals(trx, throughputRange(now), true, filters),
   }));
-
-  const imageToServiceMap = getImageToServiceMap();
-  const totalsByService = groupByServiceName(data.totals, imageToServiceMap);
-  const liveByService = groupByServiceName(data.live, imageToServiceMap);
-  const recentByService = groupByServiceName(data.recent, imageToServiceMap);
-  const names = new Set([...totalsByService.keys(), ...liveByService.keys()]);
-  const services = [...names].map((name) => ({
-    name,
-    ...summarizeWorkItems(totalsByService.get(name) ?? [], range, now),
-    live: summarizeLiveWork(liveByService.get(name) ?? [], now, computeOf(recentByService.get(name))),
-  })).sort((a, b) => b.computeMs - a.computeMs || b.total - a.total);
 
   return {
     username,
+    chain: scope.chain ?? null,
+    collection: scope.collection ?? null,
     generatedAt: now.toISOString(),
     range: rangeJson(range),
-    totals: summarizeWorkItems(data.totals, range, now),
+    totals: summarizeWorkItems(data.services.totals, range, now),
     series: buildStatusSeries(data.series, range),
-    services,
+    services: buildBreakdown('service_id', data.services, range, now),
+    chains: buildBreakdown('service_chain', data.chains, range, now),
     jobs: summarizeJobs(data.jobs),
-    live: summarizeLiveWork(data.live, now, computeOf(data.recent)),
+    live: summarizeLiveAcrossServices(data.services.live, data.services.recent, now),
     jobsLink: workflowUiLinkForUser(username),
+  };
+}
+
+/**
+ * Gets the details of a service chain: its work item stats by service (its steps), user, and
+ * collection, a time series, its finished job stats, and its live work. With a user or collection,
+ * only that work is included.
+ *
+ * @param chain - the service chain (a service name from services.yml), or '' for the work
+ * aggregated before service chains were recorded
+ * @param query - the query parameters, with lower cased keys
+ * @returns the details
+ */
+async function buildChainDetails(chain: string, query: Record<string, unknown>): Promise<object> {
+  const now = new Date();
+  const range = parseRange(query, now);
+  const scope = parseScope(query);
+  const filters: StatsFilters = { serviceChain: chain, username: scope.user, collection: scope.collection };
+
+  const data = await readOnly(async (trx) => ({
+    services: await loadBreakdown(trx, 'service_id', range, now, filters),
+    users: await loadBreakdown(trx, 'username', range, now, filters),
+    collections: await loadBreakdown(trx, 'collection', range, now, filters),
+    series: await getStatusSeries(trx, range, filters),
+    jobs: await getJobTotals(trx, range, false, filters),
+  }));
+
+  return {
+    chain,
+    user: scope.user ?? null,
+    collection: scope.collection ?? null,
+    generatedAt: now.toISOString(),
+    range: rangeJson(range),
+    totals: summarizeWorkItems(data.services.totals, range, now),
+    series: buildStatusSeries(data.series, range),
+    services: buildBreakdown('service_id', data.services, range, now),
+    users: buildBreakdown('username', data.users, range, now),
+    collections: buildBreakdown('collection', data.collections, range, now),
+    jobs: summarizeJobs(data.jobs),
+    live: summarizeLiveAcrossServices(data.services.live, data.services.recent, now),
+  };
+}
+
+/**
+ * Gets the collections with the most work items in a range, for the dashboard's collection filter.
+ * The work of a job with several collections counts for each of them.
+ *
+ * @param query - the query parameters, with lower cased keys
+ * @returns the collections
+ */
+async function buildCollections(query: Record<string, unknown>): Promise<object> {
+  const now = new Date();
+  const range = parseRange(query, now);
+  const keys = await readOnly((trx) => getTopCollections(trx, range, MAX_COLLECTIONS));
+  const counts = new Map<string, number>();
+  for (const { collection, count } of keys) {
+    for (const id of collection.split(',')) {
+      counts.set(id, (counts.get(id) ?? 0) + count);
+    }
+  }
+  return {
+    generatedAt: now.toISOString(),
+    range: rangeJson(range),
+    collections: [...counts.entries()]
+      .map(([collection, workItems]) => ({ collection, workItems }))
+      .sort((a, b) => b.workItems - a.workItems || a.collection.localeCompare(b.collection))
+      .slice(0, MAX_COLLECTIONS),
+  };
+}
+
+// The downloads from a site for a range
+interface DownloadSiteSummary {
+  // the work items that downloaded from the site, by status
+  counts: StatusCounts;
+  workItems: number;
+  successRate: number | null;
+  downloads: number;
+  downloadsPerMinute: number;
+  bytes: number;
+  avgDownloadMs: number | null;
+  maxDownloadMs: number | null;
+  // the average transfer rate of a download
+  bytesPerSecond: number | null;
+  // the summed time of the downloads
+  downloadMs: number;
+}
+
+/**
+ * Summarizes download stats rows
+ *
+ * @param rows - the rows
+ * @param range - the range they are for
+ * @param now - the current time
+ * @returns the summary
+ */
+function summarizeDownloads(rows: DownloadTotals[], range: StatsRange, now: Date): DownloadSiteSummary {
+  const counts = emptyCounts();
+  let workItems = 0;
+  let downloads = 0;
+  let bytes = 0;
+  let sumMs = 0;
+  let maxMs = 0;
+  for (const row of rows) {
+    if (row.status && (STATUSES as readonly string[]).includes(row.status)) {
+      counts[row.status as Status] += row.work_item_count;
+    }
+    workItems += row.work_item_count;
+    downloads += row.download_count;
+    bytes += row.sum_bytes;
+    sumMs += row.sum_download_ms;
+    maxMs = Math.max(maxMs, row.max_download_ms);
+  }
+  return {
+    counts,
+    workItems,
+    successRate: successRate(counts),
+    downloads,
+    downloadsPerMinute: downloads / (elapsedMs(range, now) / 60_000),
+    bytes,
+    avgDownloadMs: downloads > 0 ? Math.round(sumMs / downloads) : null,
+    maxDownloadMs: downloads > 0 ? maxMs : null,
+    bytesPerSecond: sumMs > 0 ? bytes / (sumMs / 1000) : null,
+    downloadMs: sumMs,
+  };
+}
+
+/**
+ * Gets the download sites (hosts) the services downloaded from in a range, with their download
+ * stats and the services that used them, optionally only for a service. The downloads are those
+ * harmony-service-lib logged (HTTP downloads), as reported by the service runner.
+ *
+ * @param query - the query parameters, with lower cased keys: service and the range parameters
+ * @returns the download sites
+ */
+async function buildDownloadSites(query: Record<string, unknown>): Promise<object> {
+  const now = new Date();
+  const range = parseRange(query, now);
+  const { service } = parseScope(query);
+  const rows = await readOnly(async (trx) => {
+    const filters = await filtersFor(trx, { service }, [range]);
+    return filters ? getDownloadTotals(trx, range, ['host', 'service_id', 'status'], { filters }) : [];
+  });
+  const imageToServiceMap = getImageToServiceMap();
+  const sites = [...groupBy(rows, (r) => r.host).entries()].map(([host, hostRows]) => ({
+    host,
+    ...summarizeDownloads(hostRows, range, now),
+    services: [...new Set(hostRows.map((r) => getServiceName(imageToServiceMap, r.service_id)))].sort(),
+  })).sort((a, b) => b.downloads - a.downloads || a.host.localeCompare(b.host)).slice(0, MAX_DOWNLOAD_SITES);
+  return {
+    generatedAt: now.toISOString(),
+    range: rangeJson(range),
+    service: service ?? null,
+    sites,
+  };
+}
+
+/**
+ * Gets the details of a download site: its download stats, a time series, and its stats by service
+ *
+ * @param host - the host
+ * @param query - the query parameters, with lower cased keys
+ * @returns the details
+ */
+async function buildDownloadSiteDetails(host: string, query: Record<string, unknown>): Promise<object> {
+  const now = new Date();
+  const range = parseRange(query, now);
+  const filters = { host };
+  const data = await readOnly(async (trx) => ({
+    byService: await getDownloadTotals(trx, range, ['service_id', 'status'], { filters }),
+    series: await getDownloadTotals(trx, range, [], { byBucket: true, filters }),
+  }));
+  const imageToServiceMap = getImageToServiceMap();
+  const byBucket = groupBy(data.series, (r) => String(r.bucket));
+  return {
+    host,
+    generatedAt: now.toISOString(),
+    range: rangeJson(range),
+    totals: summarizeDownloads(data.byService, range, now),
+    series: Array.from({ length: bucketCount(range) }, (_, i) => {
+      const rows = byBucket.get(String(i)) ?? [];
+      const downloads = rows.reduce((sum, r) => sum + r.download_count, 0);
+      const sumMs = rows.reduce((sum, r) => sum + r.sum_download_ms, 0);
+      return {
+        t: new Date(range.start.getTime() + i * range.bucketMs).toISOString(),
+        downloads,
+        bytes: rows.reduce((sum, r) => sum + r.sum_bytes, 0),
+        avgDownloadMs: downloads > 0 ? Math.round(sumMs / downloads) : null,
+      };
+    }),
+    services: [...groupByServiceName(data.byService, imageToServiceMap).entries()].map(([name, rows]) => ({
+      name, ...summarizeDownloads(rows, range, now),
+    })).sort((a, b) => b.downloads - a.downloads),
   };
 }
 
@@ -986,10 +1536,11 @@ function workflowUiLinkForJobWorkItems(jobID: string, status: string): string {
 
 /**
  * Gets the jobs with the most work items that reached a status in a range, optionally only for a
- * service and/or user - what the dashboard shows when a work item status count is selected.
+ * service, user, service chain, and/or collection - what the dashboard shows when a work item
+ * status count is selected.
  *
  * @param query - the query parameters, with lower cased keys: status (required), service, user,
- * limit, and the range parameters
+ * chain, collection, limit, and the range parameters
  * @returns the jobs
  */
 async function buildJobsWithWorkItemStatus(query: Record<string, unknown>): Promise<object> {
@@ -1000,21 +1551,22 @@ async function buildJobsWithWorkItemStatus(query: Record<string, unknown>): Prom
   if (!(STATUSES as readonly string[]).includes(status)) {
     throw new RequestValidationError(`status must be one of ${STATUSES.join(', ')}.`);
   }
-  const service = parseName(query.service, 'service');
-  const user = parseName(query.user, 'user');
+  const scope = parseScope(query);
 
   const jobs = await readOnly(async (trx) => {
     let serviceIDs: string[] | undefined;
-    if (service !== undefined) {
+    if (scope.service !== undefined) {
       const imageToServiceMap = getImageToServiceMap();
       serviceIDs = (await getServiceIdsInRange(trx, range))
-        .filter((id) => getServiceName(imageToServiceMap, id) === service);
+        .filter((id) => getServiceName(imageToServiceMap, id) === scope.service);
       if (serviceIDs.length === 0) {
         return [];
       }
     }
     // one more than the limit, to tell whether there are more
-    return getJobsWithWorkItemStatus(trx, range, status, limit + 1, { serviceIDs, username: user });
+    return getJobsWithWorkItemStatus(trx, range, status, limit + 1, {
+      serviceIDs, username: scope.user, serviceChain: scope.chain, collection: scope.collection,
+    });
   });
 
   // The work reaper deletes the work items of finished jobs after REAPABLE_WORK_AGE_MINUTES, so a
@@ -1026,8 +1578,10 @@ async function buildJobsWithWorkItemStatus(query: Record<string, unknown>): Prom
     range: rangeJson(range),
     workItemsReapedBefore: range.start < reapedBefore ? reapedBefore.toISOString() : null,
     status,
-    service: service ?? null,
-    user: user ?? null,
+    service: scope.service ?? null,
+    user: scope.user ?? null,
+    chain: scope.chain ?? null,
+    collection: scope.collection ?? null,
     hasMore: jobs.length > limit,
     jobs: jobs.slice(0, limit).map((j) => ({
       jobID: j.jobID,
@@ -1041,16 +1595,29 @@ async function buildJobsWithWorkItemStatus(query: Record<string, unknown>): Prom
 }
 
 /**
+ * Gets the pods of every service, from the Kubernetes API
+ *
+ * @returns the pods
+ */
+async function buildPods(): Promise<object> {
+  const now = new Date();
+  return { generatedAt: now.toISOString(), ...await getDashboardPods() };
+}
+
+/**
  * Creates an express handler that responds with a (cached) dashboard API response, in the
  * requested version of its format (with the version in the response)
  *
  * @param name - the name of the endpoint, used in the cache key
  * @param build - builds the response from the request's path parameter (if any) and query
+ * @param options - allowEmptyName: whether the path parameter may be empty (e.g. the service
+ * chain of work aggregated before chains were recorded)
  * @returns the handler
  */
 function dashboardApiHandler(
   name: string,
   build: (param: string | undefined, query: Record<string, unknown>) => Promise<object>,
+  options: { allowEmptyName?: boolean } = {},
 ): (req: HarmonyRequest, res: Response, next: NextFunction) => Promise<void> {
   return async (req, res, next): Promise<void> => {
     try {
@@ -1058,7 +1625,7 @@ function dashboardApiHandler(
       const version = parseVersion(query.version);
       delete query.version;
       const param = req.params?.name;
-      if (param !== undefined && (param.length === 0 || param.length > 255)) {
+      if (param !== undefined && ((param.length === 0 && !options.allowEmptyName) || param.length > 255)) {
         throw new RequestValidationError('Invalid name.');
       }
       const key = cacheKey(param === undefined ? name : `${name}/${param}`, { ...query, version });
@@ -1071,11 +1638,21 @@ function dashboardApiHandler(
 }
 
 export const getDashboardSummary = dashboardApiHandler('summary', (_, query) => buildSummary(query));
+export const getDashboardServices = dashboardApiHandler('services', (_, query) => buildServices(query));
 export const getDashboardServiceDetails = dashboardApiHandler(
   'services', (name, query) => buildServiceDetails(name, query));
 export const getDashboardUsers = dashboardApiHandler('users', (_, query) => buildUsers(query));
 export const getDashboardUserDetails = dashboardApiHandler(
   'users', (name, query) => buildUserDetails(name, query));
+export const getDashboardChains = dashboardApiHandler('chains', (_, query) => buildChains(query));
+export const getDashboardChainDetails = dashboardApiHandler(
+  'chains', (name, query) => buildChainDetails(name, query), { allowEmptyName: true });
+export const getDashboardCollections = dashboardApiHandler('collections', (_, query) => buildCollections(query));
+export const getDashboardDownloadSites = dashboardApiHandler(
+  'download-sites', (_, query) => buildDownloadSites(query));
+export const getDashboardDownloadSiteDetails = dashboardApiHandler(
+  'download-sites', (name, query) => buildDownloadSiteDetails(name, query));
+export const getDashboardPodsHandler = dashboardApiHandler('pods', () => buildPods());
 export const getDashboardRunningJobs = dashboardApiHandler('running-jobs', (_, query) => buildRunningJobs(query));
 export const getDashboardJobsByWorkItemStatus = dashboardApiHandler(
   'work-item-status-jobs', (_, query) => buildJobsWithWorkItemStatus(query));

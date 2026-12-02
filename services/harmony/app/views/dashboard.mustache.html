@@ -69,25 +69,6 @@
       </div>
     </section>
 
-    <section class="refreshable" aria-labelledby="servicesHeading">
-      <div class="d-flex flex-wrap align-items-end justify-content-between gap-2">
-        <h2 class="section-heading mb-2" id="servicesHeading">Services</h2>
-        <div class="d-flex flex-wrap align-items-center gap-3 mb-2">
-          <label class="visually-hidden" for="serviceFilter">Filter services</label>
-          <input type="search" id="serviceFilter" class="form-control form-control-sm" placeholder="Filter services">
-          <div class="form-check mb-0">
-            <input class="form-check-input" type="checkbox" id="hideIdle">
-            <label class="form-check-label small" for="hideIdle">Hide idle services</label>
-          </div>
-          <span id="servicesHiddenCount" class="small text-muted"></span>
-        </div>
-      </div>
-      <p class="small text-muted mb-2">Select a service to see its trends, duration distribution, versions, failure
-        categories, and users. Select a failed count to see the jobs with those failed work items. The estimated
-        backlog compute and time to clear are for the work not started yet.</p>
-      <div id="servicesTable"></div>
-    </section>
-
     <section class="refreshable" aria-labelledby="jobsHeading">
       <h2 class="section-heading" id="jobsHeading">Jobs</h2>
       <div class="kpi-row" id="jobKpis"></div>
@@ -96,24 +77,36 @@
       <div id="runningJobs" class="mt-2" hidden></div>
     </section>
 
-    <section class="refreshable" aria-labelledby="usersHeading">
-      <div class="d-flex flex-wrap align-items-end justify-content-between gap-2">
-        <h2 class="section-heading mb-2" id="usersHeading">Users</h2>
-        <div class="d-flex flex-wrap align-items-center gap-3 mb-2">
-          <label class="visually-hidden" for="userFilter">Filter users</label>
-          <input type="search" id="userFilter" class="form-control form-control-sm" placeholder="Filter users">
+    <!-- Work broken down by one dimension at a time, each row expanding to the others -->
+    <section class="refreshable" aria-labelledby="breakdownHeading">
+      <h2 class="section-heading mb-2" id="breakdownHeading">Breakdown</h2>
+      <div class="nav nav-tabs breakdown-tabs" role="tablist" id="breakdownTabs" aria-label="Break work down by"></div>
+      <div class="breakdown-toolbar d-flex flex-wrap align-items-center gap-3 py-2">
+        <label class="visually-hidden" for="breakdownFilter">Filter rows</label>
+        <input type="search" id="breakdownFilter" class="form-control form-control-sm" placeholder="Filter">
+        <span id="collectionControl" class="d-flex align-items-center gap-2">
+          <label class="small text-muted mb-0" for="collectionFilter">Collection</label>
+          <input type="search" id="collectionFilter" class="form-control form-control-sm font-monospace"
+            placeholder="All collections" list="collectionOptions" autocomplete="off"
+            title="Only the work for a collection concept ID. Applies to the service chains, services, and users.">
+          <datalist id="collectionOptions"></datalist>
+        </span>
+        <div class="form-check mb-0" id="hideIdleControl">
+          <input class="form-check-input" type="checkbox" id="hideIdle">
+          <label class="form-check-label small" for="hideIdle" id="hideIdleLabel">Hide idle services</label>
+        </div>
+        <span id="userServiceControl">
           <label class="visually-hidden" for="userService">Only users of a service</label>
           <select id="userService" class="form-select form-select-sm w-auto">
             <option value="">All services</option>
           </select>
-          <span id="usersCount" class="small text-muted"></span>
-        </div>
+        </span>
+        <span id="breakdownCount" class="small text-muted"></span>
       </div>
-      <p class="small text-muted mb-2">Compute time is the summed duration of a user's work items. Every user in the
-        range is ranked by the sorted column, and the top ones are shown. Choose a service to rank only its users by
-        their work for it. Select a user to see their usage by service and over time, or a failed count to see the
-        jobs with those failed work items.</p>
-      <div id="usersTable"></div>
+      <p class="small text-muted mb-2" id="breakdownHelp"></p>
+      <div role="tabpanel" id="breakdownPanel" tabindex="0">
+        <div id="breakdownTable"></div>
+      </div>
     </section>
 
     <!-- Lists the jobs with work items that reached a status, opened by selecting a status count -->

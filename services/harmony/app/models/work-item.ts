@@ -8,7 +8,7 @@ import DataOperation from './data-operation';
 import { Job, JobStatus } from './job';
 import Record from './record';
 import {
-  getStacLocation, WorkItemQuery, WorkItemRecord, WorkItemStatus,
+  DownloadSummary, getStacLocation, WorkItemQuery, WorkItemRecord, WorkItemStatus,
 } from './work-item-interface';
 import WorkflowStep from './workflow-steps';
 import db, { Transaction } from '../util/db';
@@ -234,9 +234,13 @@ export async function getWorkItemStatus(
  * @param id - the id of the WorkItem
  * @param status - the status to set for the WorkItem
  * @param message_category - the message category to set for the WorkItem
- * @param duration - how long the work item took to process
+ * @param duration - how long the work item took to process, from when the service pod pulled it to
+ * when its update was processed
  * @param totalItemsSize - the combined sizes of all the input granules for this work item
  * @param outputItemSizes - the separate size of each granule in the output for this work item
+ * @param podDuration - how long the service pod reported spending on the work item, or -1 if it
+ * didn't report one
+ * @param downloads - the downloads the service made for the work item, if any were reported
  */
 export async function updateWorkItemStatus(
   tx: Transaction,
@@ -246,12 +250,19 @@ export async function updateWorkItemStatus(
   duration: number,
   totalItemsSize: number,
   outputItemSizes: number[],
+  podDuration = -1,
+  downloads?: DownloadSummary[],
 ): Promise<void> {
   logger.debug(`updatedWorkItemStatus: Updating status for work item ${id} to ${status}`);
   const outputItemSizesJson = JSON.stringify(outputItemSizes);
   try {
     await tx(WorkItem.table)
-      .update({ status, message_category, duration, totalItemsSize, outputItemSizesJson: outputItemSizesJson, updatedAt: new Date() })
+      .update({
+        status, message_category, duration, totalItemsSize, outputItemSizesJson: outputItemSizesJson,
+        pod_duration: podDuration,
+        download_stats: downloads ? JSON.stringify(downloads) : null,
+        updatedAt: new Date(),
+      })
       .where({ id });
     logger.debug(`Status for work item ${id} set to ${status} | ${message_category}`);
   } catch (e) {

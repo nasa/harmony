@@ -502,5 +502,46 @@ describe('Service Runner', function () {
         expect(this.testLogs.includes(jsonLogOutput));
       });
     });
+
+    describe('download tracking', function () {
+      const download = (host: string, durationMs: number, size: number): string => JSON.stringify({
+        level: 'INFO', message: 'timing.download.end', durationMs, host, path: '/data/file.nc', size,
+      });
+
+      it('summarizes the downloads the worker logged by host', function () {
+        const logStream = new serviceRunner.LogStream(createLoggerForTest(true).testLogger);
+        logStream.write(`${download('a.example.com', 100, 1000)}\r\n${textLog}\r\n${jsonLog}\r\n`);
+        logStream.write(`${download('b.example.com', 50, 10)}\r\n${download('a.example.com', 300, 24)}\r\n`);
+        expect(logStream.downloads()).to.eql([
+          { host: 'a.example.com', count: 2, bytes: 1024, sumMs: 400, maxMs: 300 },
+          { host: 'b.example.com', count: 1, bytes: 10, sumMs: 50, maxMs: 50 },
+        ]);
+      });
+
+      it('reassembles log entries split across chunks, including a final line without a newline', function () {
+        const logStream = new serviceRunner.LogStream(createLoggerForTest(true).testLogger);
+        const line = download('a.example.com', 100, 1000);
+        logStream.write(line.slice(0, 20));
+        logStream.write(`${line.slice(20)}\n${download('a.example.com', 5, 5).slice(0, 30)}`);
+        logStream.write(download('a.example.com', 5, 5).slice(30));
+        expect(logStream.downloads()).to.eql([{ host: 'a.example.com', count: 2, bytes: 1005, sumMs: 105, maxMs: 100 }]);
+      });
+
+      it('doesn\'t buffer an unfinished line too long to be a download entry', function () {
+        const logStream = new serviceRunner.LogStream(createLoggerForTest(true).testLogger);
+        logStream.write('x'.repeat(20_000));
+        expect(logStream.partialLine).to.equal('');
+        logStream.write(`\n${download('a.example.com', 1, 1)}\n`);
+        expect(logStream.downloads()).to.eql([{ host: 'a.example.com', count: 1, bytes: 1, sumMs: 1, maxMs: 1 }]);
+      });
+
+      it('ignores text logs and entries that aren\'t complete download timings', function () {
+        const logStream = new serviceRunner.LogStream(createLoggerForTest(true).testLogger);
+        logStream.write('2022-10-06 [INFO] timing.download.end\n');
+        logStream.write(`${JSON.stringify({ message: 'timing.download.end', host: 'a.example.com' })}\n`);
+        logStream.write(`${JSON.stringify({ message: 'timing.download.start', host: 'a.example.com', durationMs: 1, size: 1 })}\n`);
+        expect(logStream.downloads()).to.be.undefined;
+      });
+    });
   });
 });

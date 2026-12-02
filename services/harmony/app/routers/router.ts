@@ -13,8 +13,9 @@ import { cloudAccessJson, cloudAccessSh } from '../frontends/cloud-access';
 import { setLogLevel } from '../frontends/configuration';
 import { getDashboard } from '../frontends/dashboard';
 import {
-  getDashboardJobsByWorkItemStatus, getDashboardRunningJobs, getDashboardServiceDetails, getDashboardSummary,
-  getDashboardUserDetails, getDashboardUsers,
+  getDashboardChainDetails, getDashboardChains, getDashboardCollections, getDashboardDownloadSiteDetails,
+  getDashboardDownloadSites, getDashboardJobsByWorkItemStatus, getDashboardPodsHandler, getDashboardRunningJobs,
+  getDashboardServiceDetails, getDashboardServices, getDashboardSummary, getDashboardUserDetails, getDashboardUsers,
 } from '../frontends/dashboard-api';
 import docsPage, { getDefaultCollectionId } from '../frontends/docs/docs';
 import { getAdminHealth, getHealth } from '../frontends/health';
@@ -366,10 +367,18 @@ export default function router({ USE_EDL_CLIENT_APP = 'false' }: RouterConfig): 
   result.get('/admin/retry-stats', asyncHandler(getRetryStatistics));
   result.get('/admin/dashboard', asyncHandler(getDashboard));
   result.get('/admin/dashboard/api/summary', asyncHandler(getDashboardSummary));
+  result.get('/admin/dashboard/api/services', asyncHandler(getDashboardServices));
   // service names that aren't configured are their image, which can contain slashes
   result.get('/admin/dashboard/api/services/:name(*)', asyncHandler(getDashboardServiceDetails));
   result.get('/admin/dashboard/api/users', asyncHandler(getDashboardUsers));
   result.get('/admin/dashboard/api/users/:name', asyncHandler(getDashboardUserDetails));
+  result.get('/admin/dashboard/api/chains', asyncHandler(getDashboardChains));
+  // service chain names can contain slashes, and are empty for work from before chains were recorded
+  result.get('/admin/dashboard/api/chains/:name(*)', asyncHandler(getDashboardChainDetails));
+  result.get('/admin/dashboard/api/collections', asyncHandler(getDashboardCollections));
+  result.get('/admin/dashboard/api/download-sites', asyncHandler(getDashboardDownloadSites));
+  result.get('/admin/dashboard/api/download-sites/:name', asyncHandler(getDashboardDownloadSiteDetails));
+  result.get('/admin/dashboard/api/pods', asyncHandler(getDashboardPodsHandler));
   result.get('/admin/dashboard/api/jobs/running', asyncHandler(getDashboardRunningJobs));
   result.get('/admin/dashboard/api/jobs/by-work-item-status', asyncHandler(getDashboardJobsByWorkItemStatus));
 

@@ -97,6 +97,8 @@ CREATE TABLE `work_items` (
   `outputItemSizesJson` text,
   `retryCount` integer not null default 0,
   `duration` float not null default -1.0,
+  `pod_duration` float not null default -1.0,
+  `download_stats` text,
   `sortIndex` integer not null default 0,
   `startedAt` datetime,
   `createdAt` datetime not null,
@@ -217,6 +219,9 @@ CREATE TABLE `work_items_stats` (
   `max_duration_ms` bigint not null default 0,
   `retry_count` bigint not null default 0,
   `sum_items_size` double precision not null default 0,
+  `pod_duration_count` bigint not null default 0,
+  `sum_pod_duration_ms` bigint not null default 0,
+  `max_pod_duration_ms` bigint not null default 0,
   `duration_bucket_0` bigint not null default 0,
   `duration_bucket_1` bigint not null default 0,
   `duration_bucket_2` bigint not null default 0,
@@ -238,6 +243,9 @@ CREATE TABLE `work_items_stats_hourly` (
   `max_duration_ms` bigint not null default 0,
   `retry_count` bigint not null default 0,
   `sum_items_size` double precision not null default 0,
+  `pod_duration_count` bigint not null default 0,
+  `sum_pod_duration_ms` bigint not null default 0,
+  `max_pod_duration_ms` bigint not null default 0,
   `duration_bucket_0` bigint not null default 0,
   `duration_bucket_1` bigint not null default 0,
   `duration_bucket_2` bigint not null default 0,
@@ -252,6 +260,8 @@ CREATE TABLE `work_items_stats_hourly` (
 CREATE TABLE `user_work_items_stats` (
   `minute` datetime not null,
   `username` varchar(255) not null,
+  `service_chain` varchar(255) not null default '',
+  `collection` varchar(1024) not null default '',
   `service_id` varchar(255) not null,
   `status` varchar(255) not null,
   `count` integer not null,
@@ -260,12 +270,17 @@ CREATE TABLE `user_work_items_stats` (
   `max_duration_ms` bigint not null default 0,
   `retry_count` bigint not null default 0,
   `sum_items_size` double precision not null default 0,
-  PRIMARY KEY (`minute`, `username`, `service_id`, `status`)
+  `pod_duration_count` bigint not null default 0,
+  `sum_pod_duration_ms` bigint not null default 0,
+  `max_pod_duration_ms` bigint not null default 0,
+  PRIMARY KEY (`minute`, `username`, `service_chain`, `collection`, `service_id`, `status`)
 );
 
 CREATE TABLE `user_work_items_stats_hourly` (
   `hour` datetime not null,
   `username` varchar(255) not null,
+  `service_chain` varchar(255) not null default '',
+  `collection` varchar(1024) not null default '',
   `service_id` varchar(255) not null,
   `status` varchar(255) not null,
   `count` integer not null,
@@ -274,7 +289,10 @@ CREATE TABLE `user_work_items_stats_hourly` (
   `max_duration_ms` bigint not null default 0,
   `retry_count` bigint not null default 0,
   `sum_items_size` double precision not null default 0,
-  PRIMARY KEY (`hour`, `username`, `service_id`, `status`)
+  `pod_duration_count` bigint not null default 0,
+  `sum_pod_duration_ms` bigint not null default 0,
+  `max_pod_duration_ms` bigint not null default 0,
+  PRIMARY KEY (`hour`, `username`, `service_chain`, `collection`, `service_id`, `status`)
 );
 
 CREATE TABLE `work_items_failure_stats` (
@@ -298,6 +316,8 @@ CREATE TABLE `work_items_failure_stats_hourly` (
 CREATE TABLE `job_stats` (
   `minute` datetime not null,
   `username` varchar(255) not null,
+  `service_chain` varchar(255) not null default '',
+  `collection` varchar(1024) not null default '',
   `is_async` boolean not null,
   `status` varchar(255) not null,
   `count` integer not null,
@@ -306,12 +326,22 @@ CREATE TABLE `job_stats` (
   `sum_granules` bigint not null default 0,
   `sum_input_size` double precision not null default 0,
   `sum_output_size` double precision not null default 0,
-  PRIMARY KEY (`minute`, `username`, `is_async`, `status`)
+  `job_duration_bucket_0` bigint not null default 0,
+  `job_duration_bucket_1` bigint not null default 0,
+  `job_duration_bucket_2` bigint not null default 0,
+  `job_duration_bucket_3` bigint not null default 0,
+  `job_duration_bucket_4` bigint not null default 0,
+  `job_duration_bucket_5` bigint not null default 0,
+  `job_duration_bucket_6` bigint not null default 0,
+  `job_duration_bucket_7` bigint not null default 0,
+  PRIMARY KEY (`minute`, `username`, `service_chain`, `collection`, `is_async`, `status`)
 );
 
 CREATE TABLE `job_stats_hourly` (
   `hour` datetime not null,
   `username` varchar(255) not null,
+  `service_chain` varchar(255) not null default '',
+  `collection` varchar(1024) not null default '',
   `is_async` boolean not null,
   `status` varchar(255) not null,
   `count` integer not null,
@@ -320,7 +350,41 @@ CREATE TABLE `job_stats_hourly` (
   `sum_granules` bigint not null default 0,
   `sum_input_size` double precision not null default 0,
   `sum_output_size` double precision not null default 0,
-  PRIMARY KEY (`hour`, `username`, `is_async`, `status`)
+  `job_duration_bucket_0` bigint not null default 0,
+  `job_duration_bucket_1` bigint not null default 0,
+  `job_duration_bucket_2` bigint not null default 0,
+  `job_duration_bucket_3` bigint not null default 0,
+  `job_duration_bucket_4` bigint not null default 0,
+  `job_duration_bucket_5` bigint not null default 0,
+  `job_duration_bucket_6` bigint not null default 0,
+  `job_duration_bucket_7` bigint not null default 0,
+  PRIMARY KEY (`hour`, `username`, `service_chain`, `collection`, `is_async`, `status`)
+);
+
+CREATE TABLE `work_items_download_stats` (
+  `minute` datetime not null,
+  `service_id` varchar(255) not null,
+  `host` varchar(255) not null,
+  `status` varchar(255) not null,
+  `work_item_count` bigint not null default 0,
+  `download_count` bigint not null default 0,
+  `sum_bytes` double precision not null default 0,
+  `sum_download_ms` bigint not null default 0,
+  `max_download_ms` bigint not null default 0,
+  PRIMARY KEY (`minute`, `service_id`, `host`, `status`)
+);
+
+CREATE TABLE `work_items_download_stats_hourly` (
+  `hour` datetime not null,
+  `service_id` varchar(255) not null,
+  `host` varchar(255) not null,
+  `status` varchar(255) not null,
+  `work_item_count` bigint not null default 0,
+  `download_count` bigint not null default 0,
+  `sum_bytes` double precision not null default 0,
+  `sum_download_ms` bigint not null default 0,
+  `max_download_ms` bigint not null default 0,
+  PRIMARY KEY (`hour`, `service_id`, `host`, `status`)
 );
 
 CREATE TABLE `run_watermarks` (

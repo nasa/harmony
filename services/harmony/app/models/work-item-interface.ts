@@ -79,6 +79,25 @@ export interface WorkItemRecord {
 
   // The position of the work item output in any following aggregation
   sortIndex: number;
+
+  // The downloads the service made for the work item, by host (sent in the update, not serialized)
+  downloads?: DownloadSummary[];
+}
+
+/**
+ * A summary of the downloads a service made from one host while processing a work item, from the
+ * `timing.download.end` entries harmony-service-lib logs for each download
+ */
+export interface DownloadSummary {
+  // the host downloaded from (the download site)
+  host: string;
+  // the number of downloads
+  count: number;
+  // the total size of the downloads in bytes
+  bytes: number;
+  // the summed and maximum time of the downloads in ms
+  sumMs: number;
+  maxMs: number;
 }
 
 export interface WorkItemQuery {

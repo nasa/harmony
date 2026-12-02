@@ -5,7 +5,7 @@ import { Logger } from 'winston';
 import { getWorkFromQueue } from './work-item-polling';
 import DataOperation from '../../models/data-operation';
 import HarmonyRequest from '../../models/harmony-request';
-import WorkItemUpdate from '../../models/work-item-update';
+import WorkItemUpdate, { sanitizeDownloads } from '../../models/work-item-update';
 import { WorkItemQueueType } from '../../util/queue/queue';
 import { getQueueForType } from '../../util/queue/queue-factory';
 
@@ -100,6 +100,7 @@ export async function updateWorkItem(req: HarmonyRequest, res: Response): Promis
     message,
     message_category,
     duration,
+    downloads,
     operation,
     outputItemSizes } = req.body;
   const totalItemsSize = req.body.totalItemsSize ? parseFloat(req.body.totalItemsSize) : 0;
@@ -123,6 +124,7 @@ export async function updateWorkItem(req: HarmonyRequest, res: Response): Promis
     totalItemsSize,
     outputItemSizes,
     duration,
+    downloads: sanitizeDownloads(downloads),
   };
   const workItemLogger = req.context.logger.child({ workItemId: update.workItemID });
   const queueType = results?.length > 1 ? WorkItemQueueType.LARGE_ITEM_UPDATE : WorkItemQueueType.SMALL_ITEM_UPDATE;

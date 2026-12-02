@@ -1,8 +1,13 @@
 // The admin dashboard page. All data comes from the dashboard API (/admin/dashboard/api/*), which
 // reads only aggregate tables, and every view is scoped by the time range filter at the top.
+//
+// Below the system wide overview, work is broken down in tabs - by service chain, service, user,
+// and download site - one shown at a time. Each row expands to its details, which break its work
+// down by the other dimensions, with links to navigate to them. The collection filter scopes the
+// service chain, service, and user tabs.
 
 import {
-  chartCard, columnChart, h, legend, lineChart, niceDurationStep, sparkline, table,
+  chartCard, columnChart, h, legend, lineChart, niceCountStep, niceDurationStep, sparkline,
 } from './charts.js';
 import {
   describeBucket, describeSpan, formatAgo, formatCompact, formatComputeTime, formatCount, formatDateTime,
@@ -18,6 +23,17 @@ const REFRESH_OPTIONS = [0, 30, 60, 300];
 // stats older than this mean the cron job that updates them may not be running
 const STALE_STATS_MS = 5 * 60000;
 const DURATION_BUCKET_LABELS = ['< 1 s', '1–5 s', '5–15 s', '15 s–1 min', '1–5 min', '5–15 min', '15 min–1 h', '≥ 1 h'];
+const BYTES_PER_MB = 1024 * 1024;
+// shown for the service chain and collection of work aggregated before they were recorded
+const NOT_RECORDED = '(not recorded)';
+
+const TABS = [
+  { key: 'chains', label: 'Service chains' },
+  { key: 'services', label: 'Services' },
+  { key: 'users', label: 'Users' },
+  { key: 'downloads', label: 'Download sites' },
+];
+const DEFAULT_TAB = 'chains';
 
 const root = document.getElementById('dashboard');
 
@@ -38,31 +54,55 @@ const STATUS_SERIES = [
   { key: 'canceled', label: 'Canceled', color: token('--viz-neutral') },
 ];
 const DURATION_SERIES = [
-  { key: 'avgDurationMs', label: 'Average', color: token('--viz-series-1') },
-  { key: 'p95DurationMs', label: 'p95', color: token('--viz-series-2') },
+  { key: 'avgDurationMs', label: 'Average total', color: token('--viz-series-1') },
+  { key: 'avgPodDurationMs', label: 'Average on pod', color: token('--viz-series-3') },
+  { key: 'p95DurationMs', label: 'p95 total', color: token('--viz-series-2') },
 ];
 const HISTOGRAM_SERIES = [{ key: 'count', label: 'Work items', color: token('--viz-series-1') }];
+const DOWNLOAD_SERIES = [{ key: 'downloads', label: 'Downloads', color: token('--viz-series-1') }];
+const DOWNLOAD_TIME_SERIES = [{ key: 'avgDownloadMs', label: 'Average download time', color: token('--viz-series-1') }];
+
+const DURATION_INFO = 'Total: from when the service pod picked up the work item until its update was processed '
+  + '(including the time the update waited in the update queue). On pod: the time the service pod reported '
+  + 'spending on the work item - downloading, processing, and staging its output. Work items Harmony failed itself '
+  + '(e.g. timed out) have no time on the pod, so the two averages can cover different work items.';
 
 const state = {
   range: { preset: DEFAULT_PRESET },
   refreshSeconds: 0,
   timer: null,
   controller: null,
+  tab: DEFAULT_TAB,
+  // the collection the service chain, service, and user tabs are filtered to
+  collection: '',
+  showCanceled: false,
+  hideIdle: true,
   summary: null,
-  users: null,
+  pods: null,
+  collections: null,
+  // each tab's list, text filter, sort, and expanded rows (key to details, null while loading)
+  lists: { chains: null, services: null, users: null, downloads: null },
+  filters: { chains: '', services: '', users: '', downloads: '' },
+  sorts: {
+    chains: { key: 'computeMs', dir: 'desc' },
+    services: { key: 'queued', dir: 'desc' },
+    users: { key: 'computeMs', dir: 'desc' },
+    downloads: { key: 'downloads', dir: 'desc' },
+  },
+  expanded: { chains: new Map(), services: new Map(), users: new Map(), downloads: new Map() },
+  // the tabs whose lists are out of date (e.g. for a previous range), reloaded when selected
+  staleTabs: new Set(),
+  // the users table's service filter
+  userService: '',
+  // the sorts of the tables in detail panels and dialogs, by table id
+  tableSorts: new Map(),
+  // the selected breakdown of each detail panel, by detail id
+  detailViews: new Map(),
+  filterTimer: null,
+  listControllers: {},
+  statusJobsController: null,
   runningJobs: null,
   showRunningJobs: false,
-  serviceDetails: new Map(),
-  userDetails: new Map(),
-  serviceSort: { key: 'queued', dir: 'desc' },
-  userSort: { key: 'computeMs', dir: 'desc' },
-  serviceFilter: '',
-  userFilter: '',
-  userFilterTimer: null,
-  userService: '',
-  usersController: null,
-  statusJobsController: null,
-  hideIdle: true,
 };
 
 // -------------------------------------------------------------------------------------------------
@@ -85,19 +125,39 @@ function rangeParams() {
 }
 
 /**
- * Gets the query parameters for the users table: the selected time range, filters, and sort. The
- * API sorts every user and returns the first ones, so the sort decides which users are shown.
+ * Gets the query parameters for the selected range and collection
  * @returns {URLSearchParams} the parameters
  */
-function usersParams() {
+function scopedParams() {
   const params = rangeParams();
-  const filter = state.userFilter.trim();
-  if (filter) params.set('filter', filter);
-  if (state.userService) params.set('service', state.userService);
-  params.set('sort', state.userSort.key);
-  params.set('dir', state.userSort.dir);
+  if (state.collection) params.set('collection', state.collection);
   return params;
 }
+
+/**
+ * Gets the query parameters for a tab's list. The users and service chains are sorted and
+ * filtered by the API, which ranks every row and returns the first ones.
+ * @param {string} tab - the tab
+ * @returns {URLSearchParams} the parameters
+ */
+function listParams(tab) {
+  if (tab === 'downloads') return rangeParams();
+  const params = scopedParams();
+  if (tab === 'users' || tab === 'chains') {
+    const filter = state.filters[tab].trim();
+    if (filter) params.set('filter', filter);
+    params.set('sort', state.sorts[tab].key);
+    params.set('dir', state.sorts[tab].dir);
+  }
+  if (tab === 'users' && state.userService) params.set('service', state.userService);
+  // the API leaves the idle service chains out before ranking and limiting the rest
+  if (tab === 'chains') params.set('hideIdle', String(state.hideIdle));
+  return params;
+}
+
+const LIST_PATHS = {
+  chains: '/chains', services: '/services', users: '/users', downloads: '/download-sites',
+};
 
 /**
  * Fetches JSON from the dashboard API
@@ -134,6 +194,70 @@ function showError(message) {
 }
 
 /**
+ * Gets the API path of the details of a row of a tab
+ * @param {string} tab - the tab
+ * @param {string} key - the row's key
+ * @returns {string} the path
+ */
+function detailPath(tab, key) {
+  const path = { chains: '/chains', services: '/services', users: '/users', downloads: '/download-sites' }[tab];
+  return `${path}/${encodeURIComponent(key)}`;
+}
+
+/**
+ * Loads (or reloads) the details of a row and renders them into its expanded row
+ * @param {string} tab - the tab
+ * @param {string} key - the row's key
+ * @param {AbortSignal} [signal] - aborts the request
+ */
+async function loadDetails(tab, key, signal) {
+  try {
+    const params = tab === 'downloads' ? rangeParams() : scopedParams();
+    const details = await fetchJson(detailPath(tab, key), params, signal);
+    if (state.expanded[tab].has(key)) {
+      state.expanded[tab].set(key, details);
+      renderDetails(tab, key);
+    }
+  } catch (e) {
+    if (e.name !== 'AbortError') {
+      document.getElementById(detailId(tab, key))?.replaceChildren(
+        h('p', { className: 'text-danger small mb-0', textContent: `Could not load details: ${e.message}` }));
+    }
+  }
+}
+
+/**
+ * Loads (or reloads) a tab's list and renders it. The unfiltered services are already in the
+ * summary, so aren't requested again.
+ * @param {string} tab - the tab
+ * @param {AbortSignal} [signal] - aborts the request (by default, a newer load of the list does)
+ */
+async function loadList(tab, signal) {
+  state.staleTabs.delete(tab);
+  if (tab === 'services' && !state.collection && state.summary) {
+    state.lists.services = { services: state.summary.services };
+    if (tab === state.tab) renderTab();
+    return;
+  }
+  let requestSignal = signal;
+  if (!requestSignal) {
+    state.listControllers[tab]?.abort();
+    const controller = new AbortController();
+    state.listControllers[tab] = controller;
+    requestSignal = controller.signal;
+  }
+  try {
+    state.lists[tab] = await fetchJson(LIST_PATHS[tab], listParams(tab), requestSignal);
+    if (tab === state.tab) renderTab();
+  } catch (e) {
+    if (e.name !== 'AbortError') {
+      state.lists[tab] = { error: e.message };
+      if (tab === state.tab) renderTab();
+    }
+  }
+}
+
+/**
  * Reloads everything shown on the page for the selected range. While loading, the current views
  * stay in place at reduced opacity rather than being cleared.
  */
@@ -142,20 +266,26 @@ async function refresh() {
   const controller = new AbortController();
   state.controller = controller;
   root.classList.add('is-loading');
-  const params = rangeParams();
   try {
-    const [summary, users] = await Promise.all([
-      fetchJson('/summary', params, controller.signal),
-      fetchJson('/users', usersParams(), controller.signal),
+    const [summary, pods] = await Promise.all([
+      fetchJson('/summary', rangeParams(), controller.signal),
+      fetchJson('/pods', new URLSearchParams(), controller.signal).catch((e) => {
+        if (e.name === 'AbortError') throw e;
+        return { available: false, reason: e.message, services: [], supportServices: [] };
+      }),
     ]);
     state.summary = summary;
-    state.users = users;
+    state.pods = pods;
+    // the collection filter's suggestions are reloaded when it is next used
+    state.collections = null;
     showError('');
     renderAll();
-    // refresh any expanded details too, so everything shown agrees on the range
+    // The selected tab's list, and its expanded details, are reloaded too so everything shown agrees
+    // on the range. The other tabs are only reloaded when they are selected, so each refresh (and
+    // auto refresh) only asks for what's on screen.
+    for (const t of TABS) state.staleTabs.add(t.key);
     await Promise.all([
-      ...[...state.serviceDetails.keys()].map((name) => loadServiceDetails(name, controller.signal)),
-      ...[...state.userDetails.keys()].map((username) => loadUserDetails(username, controller.signal)),
+      loadTab(state.tab, controller.signal),
       state.showRunningJobs ? loadRunningJobs(controller.signal) : null,
     ]);
   } catch (e) {
@@ -166,55 +296,30 @@ async function refresh() {
 }
 
 /**
- * Loads (or reloads) the details of a service and renders them into its expanded row
- * @param {string} name - the service name
- * @param {AbortSignal} [signal] - aborts the request
+ * Loads (or reloads) a tab's list and the details of its expanded rows
+ * @param {string} tab - the tab
+ * @param {AbortSignal} [signal] - aborts the requests
+ * @returns {Promise<void[]>} resolves when they have loaded
  */
-async function loadServiceDetails(name, signal) {
-  try {
-    const details = await fetchJson(`/services/${encodeURIComponent(name)}`, rangeParams(), signal);
-    if (state.serviceDetails.has(name)) {
-      state.serviceDetails.set(name, details);
-      renderServiceDetails(name);
-    }
-  } catch (e) {
-    if (e.name !== 'AbortError') renderDetailError(`service-detail-${cssId(name)}`, e.message);
-  }
+function loadTab(tab, signal) {
+  return Promise.all([
+    loadList(tab, signal),
+    ...[...state.expanded[tab].keys()].map((key) => loadDetails(tab, key, signal)),
+  ]);
 }
 
 /**
- * Loads (or reloads) the details of a user and renders them into its expanded row
- * @param {string} username - the user
- * @param {AbortSignal} [signal] - aborts the request
+ * Loads the collection filter's suggestions (the collections with the most work in the range), if
+ * they haven't been loaded for the range yet
  */
-async function loadUserDetails(username, signal) {
+async function loadCollections() {
+  if (state.collections) return;
+  state.collections = { collections: [] };
   try {
-    const details = await fetchJson(`/users/${encodeURIComponent(username)}`, rangeParams(), signal);
-    if (state.userDetails.has(username)) {
-      state.userDetails.set(username, details);
-      renderUserDetails(username);
-    }
-  } catch (e) {
-    if (e.name !== 'AbortError') renderDetailError(`user-detail-${cssId(username)}`, e.message);
-  }
-}
-
-/**
- * Reloads the users table, e.g. after the user filter changes. The filter is applied by the API, so
- * it finds users beyond the top ones by compute time.
- */
-async function loadUsers() {
-  state.usersController?.abort();
-  const controller = new AbortController();
-  state.usersController = controller;
-  try {
-    state.users = await fetchJson('/users', usersParams(), controller.signal);
-    renderUsers();
-  } catch (e) {
-    if (e.name !== 'AbortError') {
-      document.getElementById('usersTable').replaceChildren(
-        h('p', { className: 'text-danger small', textContent: `Could not load users: ${e.message}` }));
-    }
+    state.collections = await fetchJson('/collections', rangeParams());
+    renderCollectionOptions();
+  } catch {
+    // the filter still works without suggestions
   }
 }
 
@@ -248,13 +353,23 @@ function cssId(value) {
 }
 
 /**
- * Renders an error message into an expanded detail row
- * @param {string} id - the id of the detail container
- * @param {string} message - the error
+ * Gets the id of the detail container of a row
+ * @param {string} tab - the row's tab
+ * @param {string} key - the row's key
+ * @returns {string} the id
  */
-function renderDetailError(id, message) {
-  document.getElementById(id)?.replaceChildren(
-    h('p', { className: 'text-danger small mb-0', textContent: `Could not load details: ${message}` }));
+function detailId(tab, key) {
+  return `${tab}-detail-${cssId(key)}`;
+}
+
+/**
+ * Gets the display name of a service chain or collection, which is empty for work aggregated
+ * before they were recorded
+ * @param {string} name - the name
+ * @returns {string} the display name
+ */
+function displayName(name) {
+  return name === '' ? NOT_RECORDED : name;
 }
 
 /**
@@ -354,19 +469,22 @@ function backlogCompute(live) {
 }
 
 /**
- * Builds the estimated wall clock time to clear a backlog at the recent compute throughput
+ * Builds the estimated wall clock time to clear a backlog at the recent compute throughput. For a
+ * backlog spanning several services it's the longest of the services' estimates, as the services
+ * work in parallel.
  * @param {object} live - live work from the API
  * @returns {HTMLElement} the estimate
  */
 function backlogClear(live) {
   if (live.backlogClearEstimateMs === null) {
-    const title = `Nothing completed in the ${throughputWindowText()}, so there is no throughput to estimate from`;
+    const title = `A service with work not started yet completed nothing in the ${throughputWindowText()}, `
+      + 'so there is no throughput to estimate from';
     return h('span', { className: 'text-muted', title },
       'no throughput', h('span', { className: 'visually-hidden', textContent: ` (${title})` }));
   }
   if (live.backlogComputeEstimateMs === 0) return h('span', { textContent: '0' });
-  const title = `At the throughput of the ${throughputWindowText()}: on average `
-    + `${formatRate(live.recentComputeRate)} work items in progress at once`;
+  const title = `At the throughput of the ${throughputWindowText()}, for the slowest service when there are several: `
+    + `on average ${formatRate(live.recentComputeRate)} work items in progress at once in all`;
   return h('span', { title }, formatDuration(live.backlogClearEstimateMs));
 }
 
@@ -408,11 +526,11 @@ function successRateCell(rate) {
 
 /**
  * Builds a work item count that, when selected, opens a dialog listing the jobs with work items
- * that reached the status in the range (for the given service and/or user). A zero count is plain
- * text, as there is nothing to list.
+ * that reached the status in the range (for the given scope). A zero count is plain text, as there
+ * is nothing to list.
  * @param {number} count - the number of work items
  * @param {string} status - the work item status
- * @param {{service?: string, user?: string}} [scope] - the service and/or user the count is for
+ * @param {{service?: string, user?: string, chain?: string, collection?: string}} [scope] - the scope
  * @returns {HTMLElement|string} the count
  */
 function statusCount(count, status, scope = {}) {
@@ -432,14 +550,23 @@ function statusCount(count, status, scope = {}) {
 }
 
 /**
+ * Gets the status series shown in the work items by status charts - canceled work items only when
+ * selected, as a mass cancellation dwarfs everything else
+ * @returns {object[]} the series
+ */
+function visibleStatusSeries() {
+  return state.showCanceled ? STATUS_SERIES : STATUS_SERIES.filter((ser) => ser.key !== 'canceled');
+}
+
+/**
  * Builds the legend of a work items by status chart, where selecting a status opens a dialog
  * listing the jobs with work items that reached that status in the range
- * @param {{service?: string, user?: string}} [scope] - the service and/or user the chart is for
+ * @param {object} [scope] - the scope the chart is for
  * @returns {HTMLElement} the legend
  */
 function statusLegend(scope = {}) {
   return h('ul', { className: 'viz-legend', 'aria-label': 'Legend' },
-    STATUS_SERIES.map((ser) => h('li', {},
+    visibleStatusSeries().map((ser) => h('li', {},
       h('button', {
         type: 'button',
         className: 'btn-legend',
@@ -452,10 +579,29 @@ function statusLegend(scope = {}) {
 }
 
 /**
+ * Builds the "Show canceled" toggle of the work items by status charts
+ * @returns {HTMLElement} the toggle
+ */
+function canceledToggle() {
+  return h('label', { className: 'form-check-label small canceled-toggle' },
+    h('input', {
+      type: 'checkbox',
+      className: 'form-check-input me-1',
+      checked: state.showCanceled,
+      onChange: (event) => {
+        state.showCanceled = event.target.checked;
+        syncControls();
+        rerender();
+      },
+    }),
+    'Show canceled');
+}
+
+/**
  * Opens the dialog listing the jobs with the most work items that reached a status in the
- * selected range, optionally only for a service and/or user
+ * selected range, optionally only for a service, user, service chain, and/or collection
  * @param {string} status - the work item status
- * @param {{service?: string, user?: string}} scope - the service and/or user
+ * @param {{service?: string, user?: string, chain?: string, collection?: string}} scope - the scope
  */
 async function openStatusJobs(status, scope) {
   const dialog = document.getElementById('statusJobsDialog');
@@ -463,8 +609,10 @@ async function openStatusJobs(status, scope) {
   const range = state.summary?.range;
   document.getElementById('statusJobsTitle').textContent = `Jobs with ${label.toLowerCase()} work items`;
   document.getElementById('statusJobsScope').textContent = [
+    scope.chain !== undefined ? `Service chain ${displayName(scope.chain)}` : null,
     scope.service ? `Service ${scope.service}` : null,
     scope.user ? `User ${scope.user}` : null,
+    scope.collection ? `Collection ${scope.collection}` : null,
     range ? formatRange(new Date(range.start), new Date(range.end)) : null,
   ].filter(Boolean).join(' · ');
   const body = document.getElementById('statusJobsBody');
@@ -478,15 +626,29 @@ async function openStatusJobs(status, scope) {
   params.set('status', status);
   if (scope.service) params.set('service', scope.service);
   if (scope.user) params.set('user', scope.user);
+  if (scope.chain) params.set('chain', scope.chain);
+  if (scope.collection) params.set('collection', scope.collection);
   try {
     const data = await fetchJson('/jobs/by-work-item-status', params, controller.signal);
     body.replaceChildren(...[
-      table(['Job', 'User', 'Job status', `${label} work items`, `Last ${label.toLowerCase()}`],
-        data.jobs.map((j) => [
-          h('a', { href: j.link, target: '_blank', rel: 'noopener', className: 'font-monospace small', title: `${j.jobID} - opens the job's ${status} work items in a new tab`, textContent: j.jobID }),
-          j.username, j.jobStatus.replace(/_/g, ' '), formatCount(j.workItemCount),
-          formatDateTime(new Date(j.lastUpdated))]),
-        { caption: `Jobs with ${status} work items`, numeric: [3] }),
+      sortableTable({
+        id: 'status-jobs',
+        caption: `Jobs with ${status} work items`,
+        rows: data.jobs,
+        defaultSort: { key: 'count', dir: 'desc' },
+        columns: [
+          {
+            key: 'job',
+            label: 'Job',
+            sortValue: (j) => j.jobID,
+            render: (j) => h('a', { href: j.link, target: '_blank', rel: 'noopener', className: 'font-monospace small', title: `${j.jobID} - opens the job's ${status} work items in a new tab`, textContent: j.jobID }),
+          },
+          { key: 'user', label: 'User', sortValue: (j) => j.username, render: (j) => j.username },
+          { key: 'jobStatus', label: 'Job status', sortValue: (j) => j.jobStatus, render: (j) => j.jobStatus.replace(/_/g, ' ') },
+          { key: 'count', label: `${label} work items`, numeric: true, sortValue: (j) => j.workItemCount, render: (j) => formatCount(j.workItemCount) },
+          { key: 'last', label: `Last ${label.toLowerCase()}`, numeric: true, sortValue: (j) => new Date(j.lastUpdated).getTime(), render: (j) => formatDateTime(new Date(j.lastUpdated)) },
+        ],
+      }),
       data.hasMore
         ? h('p', { className: 'viz-subtitle mb-0', textContent: `Showing the ${data.jobs.length} jobs with the most ${status} work items.` })
         : null,
@@ -542,29 +704,41 @@ function bucketTitle(range, t) {
  * @param {HTMLElement} container - the card element
  * @param {object} data - an API response with range and series
  * @param {string} title - the card title
- * @param {{service?: string, user?: string}} [scope] - the service and/or user the data is for
+ * @param {object} [scope] - the scope the data is for
  */
 function renderCompletionsCard(container, data, title, scope = {}) {
   const { series, range } = data;
+  const statusSeries = visibleStatusSeries();
   chartCard(container, {
     title,
     subtitle: `Per ${describeBucket(range.bucketMs)} · select a status to see its jobs`,
     legend: statusLegend(scope),
+    actions: canceledToggle(),
     renderChart: (el) => columnChart(el, {
       count: series.length,
-      series: STATUS_SERIES,
+      series: statusSeries,
       valueAt: (i, key) => series[i][key],
       xLabel: (i) => formatTimeLabel(new Date(series[i].t), spanOf(range)),
       tooltipTitle: (i) => bucketTitle(range, series[i].t),
-      tooltipFooter: (i) => `Total ${formatCount(STATUS_SERIES.reduce((sum, ser) => sum + series[i][ser.key], 0))}`,
+      tooltipFooter: (i) => `Total ${formatCount(statusSeries.reduce((sum, ser) => sum + series[i][ser.key], 0))}`
+        + (state.showCanceled ? '' : ` · ${formatCount(series[i].canceled)} canceled not shown`),
       formatValue: formatCount,
       formatTick: formatCompact,
+      tickStep: niceCountStep,
       ariaLabel: `${title}, stacked by status`,
     }),
-    renderTable: () => table(
-      ['Time', ...STATUS_SERIES.map((ser) => ser.label)],
-      series.map((p) => [bucketTitle(range, p.t), ...STATUS_SERIES.map((ser) => formatCount(p[ser.key]))]),
-      { caption: title, numeric: [1, 2, 3, 4] }),
+    renderTable: () => sortableTable({
+      id: `${container.id || cssId(title)}-table`,
+      caption: title,
+      rows: series,
+      defaultSort: { key: 't', dir: 'asc' },
+      columns: [
+        { key: 't', label: 'Time', sortValue: (p) => new Date(p.t).getTime(), render: (p) => bucketTitle(range, p.t) },
+        ...STATUS_SERIES.map((ser) => ({
+          key: ser.key, label: ser.label, numeric: true, sortValue: (p) => p[ser.key], render: (p) => formatCount(p[ser.key]),
+        })),
+      ],
+    }),
   });
 }
 
@@ -576,13 +750,17 @@ function renderCompletionsCard(container, data, title, scope = {}) {
  */
 function renderDurationCard(container, data, title) {
   const { series, range } = data;
+  // the p95 is only available from the service level stats
+  const durationSeries = DURATION_SERIES.filter((ser) => ser.key !== 'p95DurationMs'
+    || series.some((p) => p.p95DurationMs !== null && p.p95DurationMs !== undefined));
   chartCard(container, {
     title,
-    subtitle: 'Average and estimated 95th percentile, excluding canceled work items',
-    legend: legend(DURATION_SERIES, 'line'),
+    subtitle: 'Total time and time on the pod, excluding canceled work items',
+    legend: legend(durationSeries, 'line'),
+    actions: h('i', { className: 'bi bi-info-circle kpi-info', title: DURATION_INFO, 'aria-label': DURATION_INFO }),
     renderChart: (el) => lineChart(el, {
       count: series.length,
-      series: DURATION_SERIES,
+      series: durationSeries,
       valueAt: (i, key) => series[i][key],
       xLabel: (i) => formatTimeLabel(new Date(series[i].t), spanOf(range)),
       tooltipTitle: (i) => bucketTitle(range, series[i].t),
@@ -591,10 +769,18 @@ function renderDurationCard(container, data, title) {
       tickStep: niceDurationStep,
       ariaLabel: title,
     }),
-    renderTable: () => table(
-      ['Time', ...DURATION_SERIES.map((ser) => ser.label)],
-      series.map((p) => [bucketTitle(range, p.t), ...DURATION_SERIES.map((ser) => formatDuration(p[ser.key]))]),
-      { caption: title, numeric: [1, 2] }),
+    renderTable: () => sortableTable({
+      id: `${container.id || cssId(title)}-table`,
+      caption: title,
+      rows: series,
+      defaultSort: { key: 't', dir: 'asc' },
+      columns: [
+        { key: 't', label: 'Time', sortValue: (p) => new Date(p.t).getTime(), render: (p) => bucketTitle(range, p.t) },
+        ...durationSeries.map((ser) => ({
+          key: ser.key, label: ser.label, numeric: true, sortValue: (p) => p[ser.key] ?? -1, render: (p) => formatDuration(p[ser.key]),
+        })),
+      ],
+    }),
   });
 }
 
@@ -607,9 +793,10 @@ function renderDurationCard(container, data, title) {
 function renderHistogramCard(container, histogram, title) {
   const total = histogram.reduce((sum, b) => sum + b.count, 0);
   const share = (count) => (total > 0 ? ` (${formatPercent(count / total, 1)})` : '');
+  const rows = histogram.map((b, i) => ({ ...b, index: i }));
   chartCard(container, {
     title,
-    subtitle: 'Work items by duration, excluding canceled work items',
+    subtitle: 'Work items by total duration, excluding canceled work items',
     renderChart: (el) => columnChart(el, {
       count: histogram.length,
       series: HISTOGRAM_SERIES,
@@ -620,12 +807,20 @@ function renderHistogramCard(container, histogram, title) {
       tooltipFooter: (i) => (total > 0 ? `${formatPercent(histogram[i].count / total, 1)} of work items` : ''),
       formatValue: formatCount,
       formatTick: formatCompact,
+      tickStep: niceCountStep,
       labelMax: true,
       ariaLabel: title,
     }),
-    renderTable: () => table(['Duration', 'Work items'],
-      histogram.map((b, i) => [DURATION_BUCKET_LABELS[i], `${formatCount(b.count)}${share(b.count)}`]),
-      { caption: title, numeric: [1] }),
+    renderTable: () => sortableTable({
+      id: `${container.id || cssId(title)}-table`,
+      caption: title,
+      rows,
+      defaultSort: { key: 'duration', dir: 'asc' },
+      columns: [
+        { key: 'duration', label: 'Duration', sortValue: (b) => b.index, render: (b) => DURATION_BUCKET_LABELS[b.index] },
+        { key: 'count', label: 'Work items', numeric: true, sortValue: (b) => b.count, render: (b) => `${formatCount(b.count)}${share(b.count)}` },
+      ],
+    }),
   });
 }
 
@@ -675,7 +870,8 @@ function updateSort(sort, column) {
  * @returns {object[]} the sorted rows
  */
 function sortRows(rows, columns, sort) {
-  const column = columns.find((c) => c.key === sort.key) ?? columns[0];
+  const column = columns.find((c) => c.key === sort.key && c.sortValue) ?? columns.find((c) => c.sortValue);
+  if (!column) return rows;
   const dir = sort.dir === 'asc' ? 1 : -1;
   return [...rows].sort((a, b) => {
     const x = column.sortValue(a);
@@ -686,6 +882,38 @@ function sortRows(rows, columns, sort) {
 }
 
 /**
+ * Builds a table whose columns can be sorted by selecting their headers. Its sort is kept by its
+ * id, so it survives re-rendering (e.g. on refresh).
+ * @param {object} options - the table options
+ * @param {string} options.id - identifies the table
+ * @param {object[]} options.columns - the column definitions (key, label, title, numeric, sortValue, render)
+ * @param {object[]} options.rows - the rows
+ * @param {{key: string, dir: string}} options.defaultSort - the initial sort
+ * @param {string} options.caption - the table's caption
+ * @returns {HTMLElement} the table
+ */
+function sortableTable(options) {
+  const { columns, id } = options;
+  if (!state.tableSorts.has(id)) state.tableSorts.set(id, { ...options.defaultSort });
+  const sort = state.tableSorts.get(id);
+  const container = h('div', { className: 'table-responsive' });
+  const render = () => {
+    const rows = sortRows(options.rows, columns, sort);
+    container.replaceChildren(h('table', { className: 'table table-sm viz-table' },
+      h('caption', { className: 'visually-hidden', textContent: options.caption }),
+      h('thead', {}, h('tr', {}, columns.map((c) => sortableHeader(c, sort, (key) => {
+        updateSort(sort, columns.find((col) => col.key === key));
+        render();
+      })))),
+      h('tbody', {}, rows.length === 0
+        ? h('tr', {}, h('td', { colspan: columns.length, className: 'text-muted', textContent: 'No data' }))
+        : rows.map((row) => h('tr', {}, columns.map((c) => h('td', { className: c.numeric ? 'numeric' : undefined }, c.render(row))))))));
+  };
+  render();
+  return container;
+}
+
+/**
  * Builds a table with expandable rows: clicking a row (or its disclosure button) shows a detail row
  * @param {object} options - the table options
  * @param {object[]} options.columns - the column definitions (key, label, numeric, render, sortValue)
@@ -693,40 +921,40 @@ function sortRows(rows, columns, sort) {
  * @param {object} options.sort - the current sort
  * @param {function(string): void} options.onSort - called when a column header is clicked
  * @param {function(object): string} options.keyOf - gets a row's key
- * @param {function(object): string} options.detailId - gets the id of a row's detail container
- * @param {function(string): boolean} options.isExpanded - whether a row is expanded
- * @param {function(object): void} options.onToggle - called when a row is toggled
+ * @param {function(object): string} options.labelOf - gets a row's name for screen readers
+ * @param {string} options.tab - the tab the table is in
  * @param {function(object): string} [options.rowClass] - gets extra classes for a row
  * @param {string} options.caption - the table's caption
  * @returns {HTMLElement} the table
  */
 function expandableTable(options) {
-  const { columns } = options;
+  const { columns, tab } = options;
   const bodyRows = [];
   for (const row of options.rows) {
     const key = options.keyOf(row);
-    const expanded = options.isExpanded(key);
-    const detailId = options.detailId(row);
+    const expanded = state.expanded[tab].has(key);
+    const id = detailId(tab, key);
     const toggle = h('button', {
       type: 'button',
       className: 'btn-disclosure',
       'aria-expanded': String(expanded),
-      'aria-controls': detailId,
-      'aria-label': `${expanded ? 'Hide' : 'Show'} details for ${key}`,
+      'aria-controls': id,
+      'aria-label': `${expanded ? 'Hide' : 'Show'} details for ${options.labelOf(row)}`,
       onClick: (event) => {
         event.stopPropagation();
-        options.onToggle(row);
+        toggleRow(tab, key);
       },
     }, h('i', { className: `bi ${expanded ? 'bi-chevron-down' : 'bi-chevron-right'}`, 'aria-hidden': 'true' }));
     bodyRows.push(h('tr', {
+      id: `${tab}-row-${cssId(key)}`,
       className: `expandable ${options.rowClass ? options.rowClass(row) : ''} ${expanded ? 'expanded' : ''}`,
-      onClick: () => options.onToggle(row),
+      onClick: () => toggleRow(tab, key),
     }, columns.map((column, i) => h('td', { className: column.numeric ? 'numeric' : undefined },
       i === 0 ? toggle : null, column.render(row)))));
     if (expanded) {
       bodyRows.push(h('tr', { className: 'detail-row' },
         h('td', { colspan: columns.length },
-          h('div', { id: detailId, className: 'detail-panel' },
+          h('div', { id, className: 'detail-panel' },
             h('p', { className: 'text-muted small mb-0', textContent: 'Loading…' })))));
     }
   }
@@ -736,6 +964,160 @@ function expandableTable(options) {
       h('thead', {}, h('tr', {}, columns.map((c) => sortableHeader(c, options.sort, options.onSort)))),
       h('tbody', {}, bodyRows.length ? bodyRows
         : h('tr', {}, h('td', { colspan: columns.length, className: 'text-muted', textContent: 'No data for this range' })))));
+}
+
+/**
+ * Expands or collapses a row of a tab, loading its details when it expands
+ * @param {string} tab - the tab
+ * @param {string} key - the row's key
+ */
+function toggleRow(tab, key) {
+  if (state.expanded[tab].has(key)) {
+    state.expanded[tab].delete(key);
+    renderTab();
+  } else {
+    state.expanded[tab].set(key, null);
+    renderTab();
+    loadDetails(tab, key);
+  }
+}
+
+/**
+ * Shows the row of a service chain, service, user, or download site, expanded: switches to its
+ * tab, filters the tab to it if it may not be listed (the users and service chains tables only
+ * list the top rows), and scrolls to it
+ * @param {string} tab - the tab
+ * @param {string} key - the row's key
+ */
+function navigateTo(tab, key) {
+  state.tab = tab;
+  if (tab !== 'services' && tab !== 'downloads') {
+    state.filters[tab] = key;
+  }
+  document.getElementById('breakdownFilter').value = state.filters[tab];
+  const isNew = !state.expanded[tab].has(key);
+  if (isNew) state.expanded[tab].set(key, null);
+  syncControls();
+  renderTab();
+  if (state.staleTabs.has(tab) || !state.lists[tab]) {
+    // reloads the list and every expanded row's details, including this one's
+    loadTab(tab);
+  } else {
+    if (isNew) loadDetails(tab, key);
+    if (tab === 'users' || tab === 'chains') loadList(tab);
+  }
+  document.getElementById(`${tab}-row-${cssId(key)}`)?.scrollIntoView({ block: 'center' });
+}
+
+/**
+ * Builds a link-styled button that navigates to a row of another tab
+ * @param {string} tab - the tab
+ * @param {string} key - the row's key
+ * @param {string} [label] - the text, by default the key
+ * @returns {HTMLElement} the button
+ */
+function navLink(tab, key, label = displayName(key)) {
+  const tabLabel = TABS.find((t) => t.key === tab).label.toLowerCase();
+  return h('button', {
+    type: 'button',
+    className: 'btn-nav',
+    title: `Show ${label} in the ${tabLabel} tab`,
+    onClick: (event) => {
+      event.stopPropagation();
+      navigateTo(tab, key);
+    },
+  }, label);
+}
+
+/**
+ * Builds a button that filters the service chain, service, and user tabs to a collection
+ * @param {string} key - the collection key - a collection, or several joined by commas
+ * @returns {HTMLElement|string} the button, or the display name if there is no single collection
+ */
+function collectionLink(key) {
+  if (key === '' || key.includes(',')) return h('span', { className: 'font-monospace small', textContent: displayName(key) });
+  return h('button', {
+    type: 'button',
+    className: 'btn-nav font-monospace small',
+    title: `Filter the service chains, services, and users to collection ${key}`,
+    onClick: (event) => {
+      event.stopPropagation();
+      setCollection(key);
+    },
+  }, key);
+}
+
+/**
+ * Builds the column definitions of a breakdown table (rows from the API's breakdowns)
+ * @param {object} options - the options
+ * @param {string} options.label - the first column's label
+ * @param {function(object): (Node|string)} options.renderName - renders a row's name
+ * @param {function(object): object} options.scopeOf - gets the scope of a row's counts
+ * @returns {object[]} the columns
+ */
+function breakdownColumns({ label, renderName, scopeOf }) {
+  return [
+    { key: 'name', label, sortValue: (r) => r.name, render: renderName },
+    { key: 'computeMs', label: 'Compute time', numeric: true, sortValue: (r) => r.computeMs, render: (r) => formatComputeTime(r.computeMs) },
+    { key: 'processed', label: 'Completed', title: 'Successful, warning, and failed work items (not canceled)', numeric: true, sortValue: (r) => r.processed, render: (r) => formatCount(r.processed) },
+    { key: 'failed', label: 'Failed', numeric: true, sortValue: (r) => r.counts.failed, render: (r) => statusCount(r.counts.failed, 'failed', scopeOf(r)) },
+    { key: 'successRate', label: 'Success', numeric: true, sortValue: (r) => r.successRate ?? -1, render: (r) => successRateCell(r.successRate) },
+    { key: 'avg', label: 'Avg total', title: DURATION_INFO, numeric: true, sortValue: (r) => r.avgDurationMs ?? -1, render: (r) => formatDuration(r.avgDurationMs) },
+    { key: 'avgPod', label: 'Avg on pod', title: DURATION_INFO, numeric: true, sortValue: (r) => r.avgPodDurationMs ?? -1, render: (r) => formatDuration(r.avgPodDurationMs) },
+    { key: 'ready', label: 'Ready', numeric: true, sortValue: (r) => r.live.ready, render: (r) => formatCount(r.live.ready) },
+    { key: 'backlogCompute', label: 'Est. backlog compute', numeric: true, sortValue: (r) => r.live.backlogComputeEstimateMs, render: (r) => backlogCompute(r.live) },
+    { key: 'backlogClear', label: 'Est. time to clear', numeric: true, sortValue: (r) => r.live.backlogClearEstimateMs ?? Number.MAX_SAFE_INTEGER, render: (r) => backlogClear(r.live) },
+    { key: 'running', label: 'Running', numeric: true, sortValue: (r) => r.live.running, render: (r) => formatCount(r.live.running) },
+  ];
+}
+
+/**
+ * Builds a breakdown table of a detail panel
+ * @param {string} id - identifies the table
+ * @param {object[]} rows - the rows from the API
+ * @param {object} columnOptions - see breakdownColumns
+ * @param {string} caption - the caption
+ * @returns {HTMLElement} the table
+ */
+function breakdownTable(id, rows, columnOptions, caption) {
+  return sortableTable({
+    id, caption, rows, columns: breakdownColumns(columnOptions), defaultSort: { key: 'computeMs', dir: 'desc' },
+  });
+}
+
+/**
+ * Builds the selectable breakdowns of a detail panel: buttons choosing which breakdown table is
+ * shown, and the table
+ * @param {string} panelId - the detail panel's id
+ * @param {{key: string, label: string, render: function(): HTMLElement}[]} views - the breakdowns
+ * @returns {HTMLElement} the breakdowns
+ */
+function detailBreakdowns(panelId, views) {
+  const selected = views.find((v) => v.key === state.detailViews.get(panelId)) ?? views[0];
+  const container = h('div', { className: 'detail-breakdowns' });
+  const buttons = views.map((view) => h('button', {
+    type: 'button',
+    className: `btn btn-sm ${view === selected ? 'btn-primary' : 'btn-outline-primary'}`,
+    'aria-pressed': String(view === selected),
+    onClick: (event) => {
+      event.stopPropagation();
+      state.detailViews.set(panelId, view.key);
+      container.replaceWith(detailBreakdowns(panelId, views));
+    },
+  }, view.label));
+  container.append(
+    h('div', { className: 'btn-group btn-group-sm mb-2', role: 'group', 'aria-label': 'Break down by' }, buttons),
+    h('div', { className: 'breakdown-body' }, selected.render()));
+  return container;
+}
+
+/**
+ * Gets the scope of the breakdown tabs' filters, merged with a row's scope
+ * @param {object} scope - the row's scope
+ * @returns {object} the scope
+ */
+function withCollection(scope) {
+  return state.collection ? { ...scope, collection: state.collection } : scope;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -779,12 +1161,13 @@ function renderKpis() {
   document.getElementById('kpis').replaceChildren(
     statTile({
       label: 'Work items completed',
-      value: formatCompact(totals.total),
+      info: 'Successful, warning, and failed work items. Canceled work items are not included.',
+      value: formatCompact(totals.processed),
       detail: [statusCount(totals.counts.failed, 'failed'), ' failed · ',
-        statusCount(totals.counts.canceled, 'canceled'), ' canceled'],
-      delta: delta(totals.total, previousTotals.total, { good: 'none' }),
+        statusCount(totals.counts.canceled, 'canceled'), ' canceled (not included)'],
+      delta: delta(totals.processed, previousTotals.processed, { good: 'none' }),
       comparison,
-      trend: spark(series.map((p) => p.successful + p.failed + p.canceled + p.warning), 'Trend of work items completed'),
+      trend: spark(series.map((p) => p.successful + p.failed + p.warning), 'Trend of work items completed'),
     }),
     statTile({
       label: 'Success rate',
@@ -796,22 +1179,28 @@ function renderKpis() {
     }),
     statTile({
       label: 'Throughput',
+      info: 'Successful and warning work items per minute - failed and canceled work items produced no output, so are not counted',
       value: `${formatRate(totals.throughputPerMinute)}/min`,
-      delta: delta(totals.throughputPerMinute, previousTotals.throughputPerMinute, { good: 'none' }),
+      detail: 'Successful + warning',
+      delta: delta(totals.throughputPerMinute, previousTotals.throughputPerMinute, { good: 'up' }),
       comparison,
+      trend: spark(series.map((p) => p.successful + p.warning), 'Trend of the throughput'),
     }),
     statTile({
       label: 'Average duration',
+      info: DURATION_INFO,
       value: formatDuration(totals.avgDurationMs),
-      detail: `Median ${formatDuration(totals.p50DurationMs)}`,
+      detail: `On pod ${formatDuration(totals.avgPodDurationMs)} · overhead ${formatDuration(totals.avgOverheadMs)} · `
+        + `median ${formatDuration(totals.p50DurationMs)}`,
       delta: delta(totals.avgDurationMs, previousTotals.avgDurationMs, { good: 'down' }),
       comparison,
       trend: spark(series.map((p) => p.avgDurationMs ?? 0), 'Trend of the average duration'),
     }),
     statTile({
       label: 'p95 duration',
+      info: DURATION_INFO,
       value: formatDuration(totals.p95DurationMs),
-      detail: `Max ${formatDuration(totals.maxDurationMs)}`,
+      detail: `Max ${formatDuration(totals.maxDurationMs)} · max on pod ${formatDuration(totals.maxPodDurationMs)}`,
       delta: delta(totals.p95DurationMs, previousTotals.p95DurationMs, { good: 'down' }),
       comparison,
       trend: spark(series.map((p) => p.p95DurationMs ?? 0), 'Trend of the 95th percentile duration'),
@@ -836,7 +1225,7 @@ function renderKpis() {
     }),
     statTile({
       label: 'Compute time',
-      info: 'The summed duration of every work item completed in the range, excluding canceled work items',
+      info: 'The summed total duration of every work item completed in the range, excluding canceled work items',
       value: formatComputeTime(totals.computeMs),
       detail: 'Summed work item durations',
       delta: delta(totals.computeMs, previousTotals.computeMs, { good: 'none' }),
@@ -863,6 +1252,58 @@ function retryStatsLink(range) {
 }
 
 /**
+ * Gets the pods of a service, if pod information is available
+ * @param {string} name - the service name
+ * @returns {object|null} the service's pods, or null if pod information isn't available
+ */
+function podsOf(name) {
+  if (!state.pods?.available) return null;
+  return state.pods.services.find((p) => p.name === name) ?? {
+    name, total: 0, running: 0, pending: 0, terminating: 0, other: 0, ready: 0, recentRestarts: 0,
+    recentRestartReasons: {}, deployments: [], replicas: null,
+  };
+}
+
+/**
+ * Describes how long ago restarts are counted as recent, e.g. "last 15 minutes"
+ * @returns {string} the description
+ */
+function recentRestartText() {
+  return `last ${describeSpan(state.pods?.recentRestartMs ?? 15 * 60000)}`;
+}
+
+/**
+ * Describes the recent container restarts of some pods, e.g. "2 containers restarted in the last
+ * 15 minutes: 1 OOMKilled, 1 Error"
+ * @param {number} count - the number of containers that restarted recently
+ * @param {object} reasons - the number that stopped for each reason
+ * @returns {string} the description
+ */
+function recentRestartsDescription(count, reasons) {
+  const byReason = Object.entries(reasons).map(([reason, n]) => `${n} ${reason}`).join(', ');
+  return `${formatCount(count)} container${count === 1 ? '' : 's'} restarted in the ${recentRestartText()}`
+    + (byReason ? `: ${byReason}` : '');
+}
+
+/**
+ * Builds the running pods of a service, with the rest of its pod information on hover
+ * @param {object|null} group - the service's pods
+ * @returns {HTMLElement} the count
+ */
+function podsCell(group) {
+  if (!group) return h('span', { className: 'text-muted', title: state.pods?.reason, textContent: '—' });
+  const title = [
+    `${formatCount(group.running)} running (${formatCount(group.ready)} ready), ${formatCount(group.pending)} pending, `
+      + `${formatCount(group.terminating)} terminating, ${formatCount(group.other)} other`,
+    group.replicas
+      ? `Autoscaler: ${formatCount(group.replicas.desired)} desired of ${formatCount(group.replicas.min)}–${formatCount(group.replicas.max)}`
+      : null,
+    recentRestartsDescription(group.recentRestarts, group.recentRestartReasons),
+  ].filter(Boolean).join('\n');
+  return h('span', { title, textContent: formatCount(group.running) });
+}
+
+/**
  * Renders the system wide charts and the current state card
  */
 function renderCharts() {
@@ -873,134 +1314,40 @@ function renderCharts() {
 
   const { queues, live } = summary;
   const queueValue = (count) => (count < 0 ? 'unavailable' : formatCount(count));
+  const { pods } = state;
+  let servicePods = null;
+  if (pods?.available) {
+    servicePods = { running: 0, pending: 0, recentRestarts: 0, recentRestartReasons: {} };
+    for (const g of pods.services) {
+      servicePods.running += g.running;
+      servicePods.pending += g.pending;
+      servicePods.recentRestarts += g.recentRestarts;
+      for (const [reason, n] of Object.entries(g.recentRestartReasons)) {
+        servicePods.recentRestartReasons[reason] = (servicePods.recentRestartReasons[reason] ?? 0) + n;
+      }
+    }
+  }
+  const podValue = (value, title) => (servicePods
+    ? h('span', { title, textContent: formatCount(value) })
+    : h('span', { className: 'text-muted', title: pods?.reason, textContent: 'unavailable' }));
   document.getElementById('nowCard').replaceChildren(
     h('div', { className: 'viz-card-header' },
       h('div', {}, h('h3', { className: 'viz-title', textContent: 'Right now' }),
-        h('p', { className: 'viz-subtitle', textContent: 'Live work and system queue sizes' }))),
+        h('p', { className: 'viz-subtitle', textContent: 'Live work, service pods, and system queue sizes' }))),
     h('dl', { className: 'now-list' },
       h('dt', { textContent: 'Ready work items' }), h('dd', { textContent: formatCount(live.ready) }),
       h('dt', { textContent: 'Est. backlog compute' }), h('dd', {}, backlogCompute(live)),
-      h('dt', { textContent: 'Est. time to clear the backlog' }), h('dd', {}, backlogClear(live)),
+      h('dt', { title: 'Each service works off its own backlog in parallel, so this is the longest of the services\' estimates', textContent: 'Est. time to clear the backlog (slowest service)' }), h('dd', {}, backlogClear(live)),
       h('dt', { textContent: 'Running work items' }), h('dd', { textContent: formatCount(live.running) }),
       h('dt', { textContent: 'Longest wait for new work to be performed for a job' }), h('dd', { textContent: formatDuration(live.oldestReadyWaitMs) }),
+      h('dt', { title: 'Not counting pods being terminated, e.g. scaled down or replaced by a rollout', textContent: 'Service pods running' }), h('dd', {}, podValue(servicePods?.running)),
+      h('dt', { textContent: 'Service pods pending' }), h('dd', {}, podValue(servicePods?.pending)),
+      h('dt', { textContent: `Service containers restarted in the ${recentRestartText()}` }),
+      h('dd', {}, podValue(servicePods?.recentRestarts,
+        servicePods ? recentRestartsDescription(servicePods.recentRestarts, servicePods.recentRestartReasons) : undefined)),
       h('dt', { textContent: 'Small work item update queue' }), h('dd', { textContent: queueValue(queues.smallWorkItemUpdates) }),
       h('dt', { textContent: 'Large work item update queue' }), h('dd', { textContent: queueValue(queues.largeWorkItemUpdates) }),
       h('dt', { textContent: 'Work item scheduler queue' }), h('dd', { textContent: queueValue(queues.workItemScheduler) })));
-}
-
-const SERVICE_COLUMNS = [
-  { key: 'name', label: 'Service', sortValue: (r) => r.name, render: (r) => h('span', { className: 'font-monospace', textContent: r.name }) },
-  {
-    key: 'queued',
-    label: 'Queued',
-    numeric: true,
-    sortValue: (r) => r.live.ready + r.live.running,
-    render: (r) => h('span', { title: `${formatCount(r.live.ready)} ready, ${formatCount(r.live.running)} running`, textContent: formatCount(r.live.ready + r.live.running) }),
-  },
-  { key: 'backlogCompute', label: 'Est. backlog compute', title: 'The estimated compute time of the service\'s work items not started yet', numeric: true, sortValue: (r) => r.live.backlogComputeEstimateMs, render: (r) => backlogCompute(r.live) },
-  { key: 'backlogClear', label: 'Est. time to clear', title: 'The estimated time to clear the service\'s backlog at its recent throughput', numeric: true, sortValue: (r) => r.live.backlogClearEstimateMs ?? Number.MAX_SAFE_INTEGER, render: (r) => backlogClear(r.live) },
-  { key: 'running', label: 'Running', numeric: true, sortValue: (r) => r.live.running, render: (r) => formatCount(r.live.running) },
-  { key: 'wait', label: 'Longest wait', title: 'Longest wait for new work to be performed for a job', numeric: true, sortValue: (r) => r.live.oldestReadyWaitMs ?? -1, render: (r) => formatDuration(r.live.oldestReadyWaitMs) },
-  { key: 'total', label: 'Completed', numeric: true, sortValue: (r) => r.total, render: (r) => formatCount(r.total) },
-  { key: 'failed', label: 'Failed', numeric: true, sortValue: (r) => r.counts.failed, render: (r) => statusCount(r.counts.failed, 'failed', { service: r.name }) },
-  { key: 'successRate', label: 'Success', numeric: true, sortValue: (r) => r.successRate ?? -1, render: (r) => successRateCell(r.successRate) },
-  {
-    key: 'successDelta',
-    label: 'Change',
-    numeric: true,
-    sortValue: (r) => (r.successRate === null || r.previousSuccessRate === null ? -Infinity : r.successRate - r.previousSuccessRate),
-    render: (r) => delta(r.successRate, r.previousSuccessRate, { good: 'up', mode: 'points' }) ?? '',
-  },
-  { key: 'throughput', label: 'Per min', numeric: true, sortValue: (r) => r.throughputPerMinute, render: (r) => formatRate(r.throughputPerMinute) },
-  { key: 'avg', label: 'Avg', numeric: true, sortValue: (r) => r.avgDurationMs ?? -1, render: (r) => formatDuration(r.avgDurationMs) },
-  { key: 'p95', label: 'p95', numeric: true, sortValue: (r) => r.p95DurationMs ?? -1, render: (r) => formatDuration(r.p95DurationMs) },
-  { key: 'trend', label: 'Trend', sortable: false, render: (r) => sparkline(r.spark, `Trend of work items completed by ${r.name}`) },
-];
-
-/**
- * Renders the services table
- */
-function renderServices() {
-  const { services } = state.summary;
-  const filter = state.serviceFilter.trim().toLowerCase();
-  const matching = services.filter((svc) => !filter || svc.name.toLowerCase().includes(filter));
-  const visible = matching.filter((svc) => !state.hideIdle || !svc.isIdle || state.serviceDetails.has(svc.name));
-  const hiddenCount = matching.length - visible.length;
-  document.getElementById('servicesHiddenCount').textContent = hiddenCount > 0
-    ? `${hiddenCount} idle service${hiddenCount === 1 ? '' : 's'} hidden` : '';
-
-  document.getElementById('servicesTable').replaceChildren(expandableTable({
-    columns: SERVICE_COLUMNS,
-    rows: sortRows(visible, SERVICE_COLUMNS, state.serviceSort),
-    sort: state.serviceSort,
-    onSort: (key) => {
-      updateSort(state.serviceSort, SERVICE_COLUMNS.find((c) => c.key === key));
-      renderServices();
-    },
-    keyOf: (r) => r.name,
-    detailId: (r) => `service-detail-${cssId(r.name)}`,
-    isExpanded: (name) => state.serviceDetails.has(name),
-    onToggle: (r) => {
-      if (state.serviceDetails.has(r.name)) {
-        state.serviceDetails.delete(r.name);
-        renderServices();
-      } else {
-        state.serviceDetails.set(r.name, null);
-        renderServices();
-        loadServiceDetails(r.name);
-      }
-    },
-    rowClass: (r) => (r.isIdle ? 'idle' : ''),
-    caption: 'Services',
-  }));
-  for (const name of state.serviceDetails.keys()) renderServiceDetails(name);
-}
-
-/**
- * Renders the details of an expanded service, if they have loaded
- * @param {string} name - the service name
- */
-function renderServiceDetails(name) {
-  const details = state.serviceDetails.get(name);
-  const container = document.getElementById(`service-detail-${cssId(name)}`);
-  if (!details || !container) return;
-  const { totals, live } = details;
-  const completions = h('div', { className: 'viz-card' });
-  const durations = h('div', { className: 'viz-card' });
-  const histogram = h('div', { className: 'viz-card' });
-  container.replaceChildren(
-    h('p', { className: 'detail-summary' },
-      `${formatCount(totals.total)} completed · ${formatPercent(totals.successRate)} success · `
-      + `avg ${formatDuration(totals.avgDurationMs)} · p95 ${formatDuration(totals.p95DurationMs)} · `
-      + `${formatCount(totals.retries)} retry attempts · ${formatSize(totals.itemsSizeMb)} output · `
-      + `compute ${formatComputeTime(totals.computeMs)} · now ${formatCount(live.ready)} ready `
-      + `(est. ${formatComputeTime(live.backlogComputeEstimateMs)} compute, ${backlogClearText(live)} to clear), `
-      + `${formatCount(live.running)} running`),
-    h('div', { className: 'row g-3' },
-      h('div', { className: 'col-xl-6' }, completions),
-      h('div', { className: 'col-xl-6' }, durations),
-      h('div', { className: 'col-xl-6' }, histogram),
-      h('div', { className: 'col-xl-6' },
-        h('h4', { className: 'detail-heading', textContent: 'By image' }),
-        table(['Image', 'Completed', 'Success', 'Avg', 'p95'],
-          details.images.map((img) => [
-            h('span', { className: 'font-monospace small', textContent: img.image }), formatCount(img.total),
-            successRateCell(img.successRate), formatDuration(img.avgDurationMs), formatDuration(img.p95DurationMs)]),
-          { caption: `${name} by image`, numeric: [1, 2, 3, 4] }),
-        h('h4', { className: 'detail-heading', textContent: 'Failures and warnings by message category' }),
-        table(['Status', 'Category', 'Work items'],
-          details.failureCategories.map((f) => [f.status, f.messageCategory ?? '(none)', formatCount(f.count)]),
-          { caption: `${name} failures by category`, numeric: [2] })),
-      h('div', { className: 'col-12' },
-        h('h4', { className: 'detail-heading', textContent: 'Users' }),
-        table(['User', 'Compute time', 'Completed', 'Failed', 'Success', 'Avg', 'Ready', 'Est. backlog compute', 'Est. time to clear', 'Running'],
-          details.users.map((u) => [u.username, formatComputeTime(u.computeMs), formatCount(u.total),
-            statusCount(u.counts.failed, 'failed', { service: name, user: u.username }), successRateCell(u.successRate), formatDuration(u.avgDurationMs),
-            formatCount(u.live.ready), backlogCompute(u.live), backlogClear(u.live), formatCount(u.live.running)]),
-          { caption: `${name} users`, numeric: [1, 2, 3, 4, 5, 6, 7, 8, 9] }))));
-  renderCompletionsCard(completions, details, 'Work items completed', { service: name });
-  renderDurationCard(durations, details, 'Work item duration');
-  renderHistogramCard(histogram, details.histogram, 'Duration distribution');
 }
 
 /**
@@ -1054,52 +1401,171 @@ function renderRunningJobs() {
       `${formatCount(data.runningCount)} jobs running · `,
       h('strong', { textContent: formatCount(data.stalledCount) }),
       ` not updated in the last ${formatDuration(data.stalledAfterMs)}`),
-    table(['Job', 'User', 'Status', 'Progress', 'Granules', 'Service', 'Age', 'Last update'],
-      data.jobs.map((j) => [
-        h('a', { href: j.link, className: 'font-monospace small', title: j.jobID, textContent: j.jobID.slice(0, 8) }),
-        j.username, j.status.replace(/_/g, ' '), `${j.progress}%`, formatCount(j.numInputGranules),
-        j.serviceName ?? '—', formatDuration(j.ageMs), formatAgo(j.sinceUpdateMs)]),
-      { caption: 'Longest running jobs', numeric: [3, 4, 6, 7] }));
+    sortableTable({
+      id: 'running-jobs',
+      caption: 'Longest running jobs',
+      rows: data.jobs,
+      defaultSort: { key: 'age', dir: 'desc' },
+      columns: [
+        { key: 'job', label: 'Job', sortValue: (j) => j.jobID, render: (j) => h('a', { href: j.link, className: 'font-monospace small', title: j.jobID, textContent: j.jobID.slice(0, 8) }) },
+        { key: 'user', label: 'User', sortValue: (j) => j.username, render: (j) => j.username },
+        { key: 'status', label: 'Status', sortValue: (j) => j.status, render: (j) => j.status.replace(/_/g, ' ') },
+        { key: 'progress', label: 'Progress', numeric: true, sortValue: (j) => j.progress, render: (j) => `${j.progress}%` },
+        { key: 'granules', label: 'Granules', numeric: true, sortValue: (j) => j.numInputGranules, render: (j) => formatCount(j.numInputGranules) },
+        { key: 'chain', label: 'Service chain', sortValue: (j) => j.serviceName ?? '', render: (j) => (j.serviceName ? navLink('chains', j.serviceName) : '—') },
+        { key: 'age', label: 'Age', numeric: true, sortValue: (j) => j.ageMs, render: (j) => formatDuration(j.ageMs) },
+        { key: 'update', label: 'Last update', numeric: true, sortValue: (j) => j.sinceUpdateMs, render: (j) => formatAgo(j.sinceUpdateMs) },
+      ],
+    }));
 }
 
-// The users table's columns - sorted by the API, see USER_SORTS in dashboard-api.ts
-const USER_COLUMNS = [
-  { key: 'username', label: 'User', render: (r) => r.username },
-  { key: 'computeMs', label: 'Compute time', numeric: true, render: (r) => formatComputeTime(r.computeMs) },
-  { key: 'total', label: 'Work items', numeric: true, render: (r) => formatCount(r.total) },
+// -------------------------------------------------------------------------------------------------
+// The breakdown tabs
+// -------------------------------------------------------------------------------------------------
+
+const SERVICE_COLUMNS = [
+  { key: 'name', label: 'Service', sortValue: (r) => r.name, render: (r) => h('span', { className: 'font-monospace', textContent: r.name }) },
   {
-    key: 'failed',
-    label: 'Failed',
+    key: 'queued',
+    label: 'Queued',
     numeric: true,
-    render: (r) => statusCount(r.counts.failed, 'failed', { user: r.username, service: state.userService || undefined }),
+    sortValue: (r) => r.live.ready + r.live.running,
+    render: (r) => h('span', { title: `${formatCount(r.live.ready)} ready, ${formatCount(r.live.running)} running`, textContent: formatCount(r.live.ready + r.live.running) }),
   },
-  { key: 'successRate', label: 'Success', numeric: true, render: (r) => successRateCell(r.successRate) },
+  { key: 'pods', label: 'Pods', title: 'Running service pods, and pending ones', numeric: true, sortValue: (r) => podsOf(r.name)?.running ?? -1, render: (r) => podsCell(podsOf(r.name)) },
+  { key: 'backlogCompute', label: 'Est. backlog compute', title: 'The estimated compute time of the service\'s work items not started yet', numeric: true, sortValue: (r) => r.live.backlogComputeEstimateMs, render: (r) => backlogCompute(r.live) },
+  { key: 'backlogClear', label: 'Est. time to clear', title: 'The estimated time to clear the service\'s backlog at its recent throughput', numeric: true, sortValue: (r) => r.live.backlogClearEstimateMs ?? Number.MAX_SAFE_INTEGER, render: (r) => backlogClear(r.live) },
+  { key: 'running', label: 'Running', numeric: true, sortValue: (r) => r.live.running, render: (r) => formatCount(r.live.running) },
+  { key: 'wait', label: 'Longest wait', title: 'Longest wait for new work to be performed for a job', numeric: true, sortValue: (r) => r.live.oldestReadyWaitMs ?? -1, render: (r) => formatDuration(r.live.oldestReadyWaitMs) },
+  { key: 'total', label: 'Completed', title: 'Successful, warning, and failed work items (not canceled)', numeric: true, sortValue: (r) => r.processed, render: (r) => formatCount(r.processed) },
+  { key: 'failed', label: 'Failed', numeric: true, sortValue: (r) => r.counts.failed, render: (r) => statusCount(r.counts.failed, 'failed', withCollection({ service: r.name })) },
+  { key: 'successRate', label: 'Success', numeric: true, sortValue: (r) => r.successRate ?? -1, render: (r) => successRateCell(r.successRate) },
   {
-    key: 'retries',
-    label: 'Retries',
-    title: 'Retry attempts by the user\'s work items, including work items that ultimately failed',
+    key: 'successDelta',
+    label: 'Change',
     numeric: true,
-    render: (r) => formatCount(r.retries),
+    sortValue: (r) => (r.successRate === null || r.previousSuccessRate === null ? -Infinity : r.successRate - r.previousSuccessRate),
+    render: (r) => delta(r.successRate, r.previousSuccessRate, { good: 'up', mode: 'points' }) ?? '',
   },
-  { key: 'jobs', label: 'Jobs', numeric: true, render: (r) => formatCount(r.jobs.total) },
-  { key: 'sync', label: 'Avg sync job', numeric: true, render: (r) => formatDuration(r.jobs.sync.avgDurationMs) },
-  { key: 'async', label: 'Avg async job', numeric: true, render: (r) => formatDuration(r.jobs.async.avgDurationMs) },
-  { key: 'ready', label: 'Ready', numeric: true, render: (r) => formatCount(r.live.ready) },
-  { key: 'backlogCompute', label: 'Est. backlog compute', title: 'The estimated compute time of the user\'s work items not started yet', numeric: true, render: (r) => backlogCompute(r.live) },
-  { key: 'backlogClear', label: 'Est. time to clear', title: 'The estimated time to clear the user\'s backlog at their recent throughput', numeric: true, render: (r) => backlogClear(r.live) },
-  { key: 'running', label: 'Running', numeric: true, render: (r) => formatCount(r.live.running) },
+  { key: 'throughput', label: 'Per min', title: 'Successful and warning work items per minute', numeric: true, sortValue: (r) => r.throughputPerMinute, render: (r) => formatRate(r.throughputPerMinute) },
+  { key: 'avg', label: 'Avg total', title: DURATION_INFO, numeric: true, sortValue: (r) => r.avgDurationMs ?? -1, render: (r) => formatDuration(r.avgDurationMs) },
+  { key: 'avgPod', label: 'Avg on pod', title: DURATION_INFO, numeric: true, sortValue: (r) => r.avgPodDurationMs ?? -1, render: (r) => formatDuration(r.avgPodDurationMs) },
+  { key: 'p95', label: 'p95', title: 'The 95th percentile total duration (not available with a collection filter)', numeric: true, sortValue: (r) => r.p95DurationMs ?? -1, render: (r) => formatDuration(r.p95DurationMs) },
+  { key: 'trend', label: 'Trend', sortable: false, render: (r) => sparkline(r.spark, `Trend of work items completed by ${r.name}`) },
 ];
 
-// The users table's job columns, which are hidden when the table is filtered to a service, as
-// finished job stats aren't kept by service
-const USER_JOB_COLUMN_KEYS = ['jobs', 'sync', 'async'];
+// The users and service chains tables' columns - sorted by the API, see DIMENSION_SORTS in
+// dashboard-api.ts. The job columns are hidden when the table is filtered to a service, as finished
+// job stats aren't kept by service.
+const JOB_COLUMN_KEYS = ['jobs', 'sync', 'async'];
 
 /**
- * Gets the users table's columns for the current service filter
+ * Gets the columns of the users or service chains table
+ * @param {string} tab - users or chains
  * @returns {object[]} the columns
  */
-function userColumns() {
-  return state.userService ? USER_COLUMNS.filter((c) => !USER_JOB_COLUMN_KEYS.includes(c.key)) : USER_COLUMNS;
+function dimensionColumns(tab) {
+  const scopeOf = (r) => withCollection(tab === 'users'
+    ? { user: r.username, service: state.userService || undefined } : { chain: r.name });
+  const columns = [
+    tab === 'users'
+      ? { key: 'username', label: 'User', render: (r) => r.username }
+      : { key: 'name', label: 'Service chain', render: (r) => h('span', { className: 'font-monospace', textContent: displayName(r.name) }) },
+    { key: 'computeMs', label: 'Compute time', numeric: true, render: (r) => formatComputeTime(r.computeMs) },
+    { key: 'total', label: 'Completed', title: 'Successful, warning, and failed work items (not canceled)', numeric: true, render: (r) => formatCount(r.processed) },
+    { key: 'failed', label: 'Failed', numeric: true, render: (r) => statusCount(r.counts.failed, 'failed', scopeOf(r)) },
+    { key: 'successRate', label: 'Success', numeric: true, render: (r) => successRateCell(r.successRate) },
+    {
+      key: 'retries',
+      label: 'Retries',
+      title: 'Retry attempts by the work items, including work items that ultimately failed',
+      numeric: true,
+      render: (r) => formatCount(r.retries),
+    },
+    { key: 'avg', label: 'Avg total', title: DURATION_INFO, numeric: true, render: (r) => formatDuration(r.avgDurationMs) },
+    { key: 'avgPod', label: 'Avg on pod', title: DURATION_INFO, numeric: true, render: (r) => formatDuration(r.avgPodDurationMs) },
+    { key: 'jobs', label: 'Jobs', title: 'Jobs that finished in the range', numeric: true, render: (r) => formatCount(r.jobs.total) },
+    { key: 'sync', label: 'Avg sync job', numeric: true, render: (r) => formatDuration(r.jobs.sync.avgDurationMs) },
+    { key: 'async', label: 'Avg async job', numeric: true, render: (r) => formatDuration(r.jobs.async.avgDurationMs) },
+    { key: 'ready', label: 'Ready', numeric: true, render: (r) => formatCount(r.live.ready) },
+    { key: 'backlogCompute', label: 'Est. backlog compute', title: 'The estimated compute time of the work items not started yet', numeric: true, render: (r) => backlogCompute(r.live) },
+    { key: 'backlogClear', label: 'Est. time to clear', title: 'The estimated time to clear the backlog at the recent throughput - the slowest service\'s, as services work in parallel', numeric: true, render: (r) => backlogClear(r.live) },
+    { key: 'running', label: 'Running', numeric: true, render: (r) => formatCount(r.live.running) },
+  ];
+  return tab === 'users' && state.userService ? columns.filter((c) => !JOB_COLUMN_KEYS.includes(c.key)) : columns;
+}
+
+const DOWNLOAD_COLUMNS = [
+  { key: 'host', label: 'Download site', sortValue: (r) => r.host, render: (r) => h('span', { className: 'font-monospace', textContent: r.host }) },
+  { key: 'services', label: 'Services', sortValue: (r) => r.services.join(', '), render: (r) => r.services.join(', ') },
+  { key: 'downloads', label: 'Downloads', numeric: true, sortValue: (r) => r.downloads, render: (r) => formatCount(r.downloads) },
+  { key: 'perMinute', label: 'Per min', numeric: true, sortValue: (r) => r.downloadsPerMinute, render: (r) => formatRate(r.downloadsPerMinute) },
+  { key: 'bytes', label: 'Data', numeric: true, sortValue: (r) => r.bytes, render: (r) => formatSize(r.bytes / BYTES_PER_MB) },
+  { key: 'avg', label: 'Avg download', numeric: true, sortValue: (r) => r.avgDownloadMs ?? -1, render: (r) => formatDuration(r.avgDownloadMs) },
+  { key: 'max', label: 'Max download', numeric: true, sortValue: (r) => r.maxDownloadMs ?? -1, render: (r) => formatDuration(r.maxDownloadMs) },
+  { key: 'rate', label: 'Transfer rate', title: 'The average transfer rate of a download', numeric: true, sortValue: (r) => r.bytesPerSecond ?? -1, render: (r) => (r.bytesPerSecond === null ? '—' : `${formatSize(r.bytesPerSecond / BYTES_PER_MB)}/s`) },
+  { key: 'workItems', label: 'Work items', title: 'Work items that downloaded from the site', numeric: true, sortValue: (r) => r.workItems, render: (r) => formatCount(r.workItems) },
+  { key: 'successRate', label: 'Success', title: 'The success rate of the work items that downloaded from the site', numeric: true, sortValue: (r) => r.successRate ?? -1, render: (r) => successRateCell(r.successRate) },
+];
+
+const TAB_HELP = {
+  chains: 'A service chain is the chain of services (from services.yml) a request was given to. Every configured chain '
+    + 'is listed - uncheck "Hide idle" to see those with no work. Select a chain to see its trends and its work by service, '
+    + 'user, and collection. Rows are ranked by the sorted column and the top ones shown. Work from before service chains '
+    + 'were recorded is listed as "(not recorded)".',
+  services: 'Select a service to see its trends, duration distribution, versions, failure categories, pods, and its work by '
+    + 'service chain and user. Select a failed count to see the jobs with those failed work items. The estimated backlog '
+    + 'compute and time to clear are for the work not started yet.',
+  users: 'Compute time is the summed duration of a user\'s work items. Every user in the range is ranked by the sorted '
+    + 'column, and the top ones are shown. Choose a service to rank only its users by their work for it. Select a user to '
+    + 'see their usage by service chain and service, and over time.',
+  downloads: 'The hosts services downloaded their input data from, from the download timings harmony-service-lib logs.',
+};
+
+/**
+ * Renders the tab list and the toolbar for the selected tab
+ */
+function renderTabControls() {
+  document.getElementById('breakdownTabs').replaceChildren(...TABS.map((t) => h('button', {
+    type: 'button',
+    role: 'tab',
+    id: `tab-${t.key}`,
+    className: `nav-link ${t.key === state.tab ? 'active' : ''}`,
+    'aria-selected': String(t.key === state.tab),
+    'aria-controls': 'breakdownPanel',
+    tabindex: t.key === state.tab ? '0' : '-1',
+    onClick: () => selectTab(t.key),
+    onKeydown: (event) => {
+      const index = TABS.findIndex((x) => x.key === state.tab);
+      let next = null;
+      if (event.key === 'ArrowRight') next = TABS[(index + 1) % TABS.length];
+      if (event.key === 'ArrowLeft') next = TABS[(index - 1 + TABS.length) % TABS.length];
+      if (next) {
+        event.preventDefault();
+        selectTab(next.key);
+        document.getElementById(`tab-${next.key}`).focus();
+      }
+    },
+  }, t.label)));
+  document.getElementById('breakdownPanel').setAttribute('aria-labelledby', `tab-${state.tab}`);
+  const filter = document.getElementById('breakdownFilter');
+  filter.placeholder = `Filter ${TABS.find((t) => t.key === state.tab).label.toLowerCase()}`;
+  filter.value = state.filters[state.tab];
+  document.getElementById('hideIdleControl').hidden = state.tab !== 'services' && state.tab !== 'chains';
+  document.getElementById('hideIdleLabel').textContent = state.tab === 'chains' ? 'Hide idle service chains' : 'Hide idle services';
+  document.getElementById('userServiceControl').hidden = state.tab !== 'users';
+  // download stats aren't kept by collection
+  document.getElementById('collectionControl').hidden = state.tab === 'downloads';
+  document.getElementById('collectionFilter').value = state.collection;
+  document.getElementById('breakdownHelp').textContent = TAB_HELP[state.tab];
+}
+
+/**
+ * Updates the collection filter's suggestions from the collections in the range
+ */
+function renderCollectionOptions() {
+  document.getElementById('collectionOptions').replaceChildren(...(state.collections?.collections ?? [])
+    .map((c) => h('option', { value: c.collection, textContent: `${formatCount(c.workItems)} work items` })));
 }
 
 /**
@@ -1117,78 +1583,412 @@ function renderUserServiceOptions() {
 }
 
 /**
- * Renders the users table. The rows are already sorted (and limited) by the API.
+ * Renders the selected tab's table, and the details of its expanded rows
  */
-function renderUsers() {
-  const { users, totalUsers } = state.users;
-  const columns = userColumns();
-  const sortLabel = (columns.find((c) => c.key === state.userSort.key)?.label ?? 'compute time').toLowerCase();
-  const scope = [
-    state.userService ? ` of ${state.userService}` : '',
-    state.userFilter.trim() ? ' matching the filter' : '',
-  ].join('');
-  document.getElementById('usersCount').textContent = totalUsers > users.length
-    ? `Top ${users.length} of ${formatCount(totalUsers)} users${scope} by ${sortLabel}`
-      + (state.userSort.dir === 'asc' ? ' (ascending)' : '')
-    : `${formatCount(totalUsers)} user${totalUsers === 1 ? '' : 's'}${scope}`;
-  document.getElementById('usersTable').replaceChildren(expandableTable({
-    columns,
-    rows: users,
-    sort: state.userSort,
-    onSort: (key) => {
-      updateSort(state.userSort, columns.find((c) => c.key === key));
-      loadUsers();
-    },
-    keyOf: (r) => r.username,
-    detailId: (r) => `user-detail-${cssId(r.username)}`,
-    isExpanded: (username) => state.userDetails.has(username),
-    onToggle: (r) => {
-      if (state.userDetails.has(r.username)) {
-        state.userDetails.delete(r.username);
-        renderUsers();
-      } else {
-        state.userDetails.set(r.username, null);
-        renderUsers();
-        loadUserDetails(r.username);
-      }
-    },
-    caption: 'Users',
-  }));
-  for (const username of state.userDetails.keys()) renderUserDetails(username);
+function renderTab() {
+  renderTabControls();
+  const { tab } = state;
+  const data = state.lists[tab];
+  const container = document.getElementById('breakdownTable');
+  const count = document.getElementById('breakdownCount');
+  if (!data) {
+    count.textContent = '';
+    container.replaceChildren(h('p', { className: 'text-muted small', textContent: 'Loading…' }));
+    return;
+  }
+  if (data.error) {
+    count.textContent = '';
+    container.replaceChildren(h('p', { className: 'text-danger small', textContent: `Could not load: ${data.error}` }));
+    return;
+  }
+  if (tab === 'services') renderServicesTable(data, container, count);
+  else if (tab === 'downloads') renderDownloadsTable(data, container, count);
+  else renderDimensionTable(tab, data, container, count);
+  for (const key of state.expanded[tab].keys()) renderDetails(tab, key);
 }
 
 /**
- * Renders the details of an expanded user, if they have loaded
- * @param {string} username - the user
+ * Renders the services table
+ * @param {object} data - the services from the API
+ * @param {HTMLElement} container - the table's container
+ * @param {HTMLElement} count - the element describing the rows shown
  */
-function renderUserDetails(username) {
-  const details = state.userDetails.get(username);
-  const container = document.getElementById(`user-detail-${cssId(username)}`);
+function renderServicesTable(data, container, count) {
+  const filter = state.filters.services.trim().toLowerCase();
+  const matching = data.services.filter((svc) => !filter || svc.name.toLowerCase().includes(filter));
+  const visible = matching.filter((svc) => !state.hideIdle || !svc.isIdle || state.expanded.services.has(svc.name));
+  const hiddenCount = matching.length - visible.length;
+  count.textContent = hiddenCount > 0 ? `${hiddenCount} idle service${hiddenCount === 1 ? '' : 's'} hidden` : '';
+  container.replaceChildren(expandableTable({
+    tab: 'services',
+    columns: SERVICE_COLUMNS,
+    rows: sortRows(visible, SERVICE_COLUMNS, state.sorts.services),
+    sort: state.sorts.services,
+    onSort: (key) => {
+      updateSort(state.sorts.services, SERVICE_COLUMNS.find((c) => c.key === key));
+      renderTab();
+    },
+    keyOf: (r) => r.name,
+    labelOf: (r) => r.name,
+    rowClass: (r) => (r.isIdle ? 'idle' : ''),
+    caption: 'Services',
+  }));
+}
+
+/**
+ * Renders the users or service chains table. The rows are already sorted (and limited) by the API.
+ * @param {string} tab - users or chains
+ * @param {object} data - the rows from the API
+ * @param {HTMLElement} container - the table's container
+ * @param {HTMLElement} count - the element describing the rows shown
+ */
+function renderDimensionTable(tab, data, container, count) {
+  const rows = tab === 'users' ? data.users : data.chains;
+  const total = tab === 'users' ? data.totalUsers : data.totalChains;
+  const noun = tab === 'users' ? 'user' : 'service chain';
+  const columns = dimensionColumns(tab);
+  const sort = state.sorts[tab];
+  const sortLabel = (columns.find((c) => c.key === sort.key)?.label ?? 'compute time').toLowerCase();
+  const scope = [
+    tab === 'users' && state.userService ? ` of ${state.userService}` : '',
+    state.collection ? ` for ${state.collection}` : '',
+    state.filters[tab].trim() ? ' matching the filter' : '',
+  ].join('');
+  const idleHidden = data.idleHidden
+    ? ` · ${formatCount(data.idleHidden)} idle ${noun}${data.idleHidden === 1 ? '' : 's'} hidden` : '';
+  count.textContent = (total > rows.length
+    ? `Top ${rows.length} of ${formatCount(total)} ${noun}s${scope} by ${sortLabel}${sort.dir === 'asc' ? ' (ascending)' : ''}`
+    : `${formatCount(total)} ${noun}${total === 1 ? '' : 's'}${scope}`) + idleHidden;
+  container.replaceChildren(expandableTable({
+    tab,
+    columns,
+    rows,
+    sort,
+    onSort: (key) => {
+      updateSort(sort, columns.find((c) => c.key === key));
+      loadList(tab);
+    },
+    keyOf: (r) => (tab === 'users' ? r.username : r.name),
+    labelOf: (r) => (tab === 'users' ? r.username : displayName(r.name)),
+    rowClass: (r) => (r.isIdle ? 'idle' : ''),
+    caption: tab === 'users' ? 'Users' : 'Service chains',
+  }));
+}
+
+/**
+ * Renders the download sites table
+ * @param {object} data - the download sites from the API
+ * @param {HTMLElement} container - the table's container
+ * @param {HTMLElement} count - the element describing the rows shown
+ */
+function renderDownloadsTable(data, container, count) {
+  const filter = state.filters.downloads.trim().toLowerCase();
+  const visible = data.sites.filter((s) => !filter || s.host.toLowerCase().includes(filter));
+  count.textContent = `${formatCount(visible.length)} download site${visible.length === 1 ? '' : 's'}`;
+  container.replaceChildren(expandableTable({
+    tab: 'downloads',
+    columns: DOWNLOAD_COLUMNS,
+    rows: sortRows(visible, DOWNLOAD_COLUMNS, state.sorts.downloads),
+    sort: state.sorts.downloads,
+    onSort: (key) => {
+      updateSort(state.sorts.downloads, DOWNLOAD_COLUMNS.find((c) => c.key === key));
+      renderTab();
+    },
+    keyOf: (r) => r.host,
+    labelOf: (r) => r.host,
+    caption: 'Download sites',
+  }));
+}
+
+/**
+ * Renders the details of an expanded row, if they have loaded
+ * @param {string} tab - the row's tab
+ * @param {string} key - the row's key
+ */
+function renderDetails(tab, key) {
+  const details = state.expanded[tab].get(key);
+  const container = document.getElementById(detailId(tab, key));
   if (!details || !container) return;
-  const { totals, jobs, live } = details;
+  if (tab === 'services') renderServiceDetails(container, key, details);
+  else if (tab === 'users') renderUserDetails(container, key, details);
+  else if (tab === 'chains') renderChainDetails(container, key, details);
+  else renderDownloadSiteDetails(container, key, details);
+}
+
+/**
+ * Builds the summary line of a detail panel
+ * @param {object} totals - the work item totals
+ * @param {object} live - the live work
+ * @param {(string|Node)[]} [extra] - more to add to the end
+ * @returns {HTMLElement} the summary
+ */
+function detailSummary(totals, live, extra = []) {
+  return h('p', { className: 'detail-summary' },
+    `${formatCount(totals.processed)} completed (${formatCount(totals.counts.canceled)} canceled) · `
+    + `${formatPercent(totals.successRate)} success · avg ${formatDuration(totals.avgDurationMs)} total, `
+    + `${formatDuration(totals.avgPodDurationMs)} on pod · ${formatCount(totals.retries)} retry attempts · `
+    + `${formatSize(totals.itemsSizeMb)} output · compute ${formatComputeTime(totals.computeMs)} · `
+    + `now ${formatCount(live.ready)} ready (est. ${formatComputeTime(live.backlogComputeEstimateMs)} compute, `
+    + `${backlogClearText(live)} to clear), ${formatCount(live.running)} running`,
+    ...extra);
+}
+
+/**
+ * Builds the scope note of a detail panel when the tabs are filtered to a collection
+ * @returns {HTMLElement|string} the note
+ */
+function collectionNote() {
+  // an empty string rather than null, as it's passed to replaceChildren
+  return state.collection
+    ? h('p', { className: 'small text-muted mb-2', textContent: `Only the work for collection ${state.collection}.` })
+    : '';
+}
+
+/**
+ * Renders the details of an expanded service
+ * @param {HTMLElement} container - the detail container
+ * @param {string} name - the service name
+ * @param {object} details - the details from the API
+ */
+function renderServiceDetails(container, name, details) {
+  const { totals, live } = details;
+  const id = detailId('services', name);
   const completions = h('div', { className: 'viz-card' });
+  const durations = h('div', { className: 'viz-card' });
+  const histogram = details.histogram ? h('div', { className: 'viz-card' }) : null;
+  const pods = podsOf(name);
   container.replaceChildren(
-    h('p', { className: 'detail-summary' },
-      `${formatCount(totals.total)} work items · compute ${formatComputeTime(totals.computeMs)} · `
-      + `${formatPercent(totals.successRate)} success · ${formatCount(jobs.total)} jobs finished `
-      + `(${formatCount(jobs.counts.failed)} failed) · avg sync job ${formatDuration(jobs.sync.avgDurationMs)} · `
-      + `avg async job ${formatDuration(jobs.async.avgDurationMs)} · now ${formatCount(live.ready)} ready `
-      + `(est. ${formatComputeTime(live.backlogComputeEstimateMs)} compute, ${backlogClearText(live)} to clear), `
-      + `${formatCount(live.running)} running · `,
+    collectionNote(),
+    detailSummary(totals, live),
+    h('div', { className: 'row g-3' },
+      h('div', { className: 'col-xl-6' }, completions),
+      h('div', { className: 'col-xl-6' }, durations),
+      histogram ? h('div', { className: 'col-xl-6' }, histogram) : null,
+      h('div', { className: 'col-xl-6' },
+        h('h4', { className: 'detail-heading', textContent: 'By image' }),
+        sortableTable({
+          id: `${id}-images`,
+          caption: `${name} by image`,
+          rows: details.images,
+          defaultSort: { key: 'total', dir: 'desc' },
+          columns: [
+            { key: 'image', label: 'Image', sortValue: (img) => img.image, render: (img) => h('span', { className: 'font-monospace small', textContent: img.image }) },
+            { key: 'total', label: 'Completed', numeric: true, sortValue: (img) => img.processed, render: (img) => formatCount(img.processed) },
+            { key: 'successRate', label: 'Success', numeric: true, sortValue: (img) => img.successRate ?? -1, render: (img) => successRateCell(img.successRate) },
+            { key: 'avg', label: 'Avg total', numeric: true, sortValue: (img) => img.avgDurationMs ?? -1, render: (img) => formatDuration(img.avgDurationMs) },
+            { key: 'avgPod', label: 'Avg on pod', numeric: true, sortValue: (img) => img.avgPodDurationMs ?? -1, render: (img) => formatDuration(img.avgPodDurationMs) },
+            { key: 'p95', label: 'p95', numeric: true, sortValue: (img) => img.p95DurationMs ?? -1, render: (img) => formatDuration(img.p95DurationMs) },
+          ],
+        }),
+        details.failureCategories ? [
+          h('h4', { className: 'detail-heading', textContent: 'Failures and warnings by message category' }),
+          sortableTable({
+            id: `${id}-failures`,
+            caption: `${name} failures by category`,
+            rows: details.failureCategories,
+            defaultSort: { key: 'count', dir: 'desc' },
+            columns: [
+              { key: 'status', label: 'Status', sortValue: (f) => f.status, render: (f) => f.status },
+              { key: 'category', label: 'Category', sortValue: (f) => f.messageCategory ?? '', render: (f) => f.messageCategory ?? '(none)' },
+              { key: 'count', label: 'Work items', numeric: true, sortValue: (f) => f.count, render: (f) => formatCount(f.count) },
+            ],
+          }),
+        ] : h('p', { className: 'small text-muted', textContent: 'Failure categories are not available with a collection filter.' })),
+      h('div', { className: 'col-12' },
+        h('h4', { className: 'detail-heading', textContent: 'Pods' }),
+        pods ? h('p', {
+          className: 'detail-summary',
+          textContent: [
+            `${formatCount(pods.running)} running`, `${formatCount(pods.pending)} pending`,
+            `${formatCount(pods.terminating)} terminating`,
+            pods.replicas ? `autoscaler ${formatCount(pods.replicas.desired)} desired (max ${formatCount(pods.replicas.max)})` : null,
+            recentRestartsDescription(pods.recentRestarts, pods.recentRestartReasons),
+          ].filter(Boolean).join(' · '),
+        }) : h('p', { className: 'small text-muted', textContent: state.pods?.reason ?? 'Pod information is not available.' })),
+      h('div', { className: 'col-12' },
+        detailBreakdowns(id, [
+          {
+            key: 'chains',
+            label: 'By service chain',
+            render: () => breakdownTable(`${id}-chains`, details.chains,
+              { label: 'Service chain', renderName: (r) => navLink('chains', r.name), scopeOf: (r) => withCollection({ service: name, chain: r.name }) },
+              `${name} by service chain`),
+          },
+          {
+            key: 'users',
+            label: 'By user',
+            render: () => breakdownTable(`${id}-users`, details.users.map((u) => ({ ...u, name: u.username })),
+              { label: 'User', renderName: (r) => navLink('users', r.name), scopeOf: (r) => withCollection({ service: name, user: r.name }) },
+              `${name} by user`),
+          },
+        ]))));
+  renderCompletionsCard(completions, details, 'Work items completed', withCollection({ service: name }));
+  renderDurationCard(durations, details, 'Work item duration');
+  if (histogram) renderHistogramCard(histogram, details.histogram, 'Duration distribution');
+}
+
+/**
+ * Builds the job stats line of a detail panel
+ * @param {object} jobs - the job stats
+ * @returns {string} the line
+ */
+function jobsText(jobs) {
+  return `${formatCount(jobs.total)} jobs finished (${formatCount(jobs.counts.failed)} failed, `
+    + `${formatCount(jobs.counts.canceled)} canceled) · avg sync job ${formatDuration(jobs.sync.avgDurationMs)} · `
+    + `avg async job ${formatDuration(jobs.async.avgDurationMs)} · `;
+}
+
+/**
+ * Renders the details of an expanded user
+ * @param {HTMLElement} container - the detail container
+ * @param {string} username - the user
+ * @param {object} details - the details from the API
+ */
+function renderUserDetails(container, username, details) {
+  const { totals, jobs, live } = details;
+  const id = detailId('users', username);
+  const completions = h('div', { className: 'viz-card' });
+  const durations = h('div', { className: 'viz-card' });
+  container.replaceChildren(
+    collectionNote(),
+    detailSummary(totals, live),
+    h('p', { className: 'detail-summary' }, jobsText(jobs),
       h('a', { href: details.jobsLink, textContent: 'View jobs in the workflow UI' })),
     h('div', { className: 'row g-3' },
       h('div', { className: 'col-xl-6' }, completions),
-      h('div', { className: 'col-xl-6' },
+      h('div', { className: 'col-xl-6' }, durations),
+      h('div', { className: 'col-12' },
+        detailBreakdowns(id, [
+          {
+            key: 'chains',
+            label: 'By service chain',
+            render: () => breakdownTable(`${id}-chains`, details.chains,
+              { label: 'Service chain', renderName: (r) => navLink('chains', r.name), scopeOf: (r) => withCollection({ user: username, chain: r.name }) },
+              `${username} by service chain`),
+          },
+          {
+            key: 'services',
+            label: 'By service',
+            render: () => breakdownTable(`${id}-services`, details.services,
+              { label: 'Service', renderName: (r) => navLink('services', r.name), scopeOf: (r) => withCollection({ user: username, service: r.name }) },
+              `${username} by service`),
+          },
+        ]))));
+  renderCompletionsCard(completions, details, 'Work items completed', withCollection({ user: username }));
+  renderDurationCard(durations, details, 'Work item duration');
+}
+
+/**
+ * Renders the details of an expanded service chain
+ * @param {HTMLElement} container - the detail container
+ * @param {string} chain - the service chain
+ * @param {object} details - the details from the API
+ */
+function renderChainDetails(container, chain, details) {
+  const { totals, jobs, live } = details;
+  const id = detailId('chains', chain);
+  const completions = h('div', { className: 'viz-card' });
+  const durations = h('div', { className: 'viz-card' });
+  container.replaceChildren(
+    collectionNote(),
+    detailSummary(totals, live),
+    h('p', { className: 'detail-summary', textContent: jobsText(jobs).replace(/ · $/, '') }),
+    h('div', { className: 'row g-3' },
+      h('div', { className: 'col-xl-6' }, completions),
+      h('div', { className: 'col-xl-6' }, durations),
+      h('div', { className: 'col-12' },
+        detailBreakdowns(id, [
+          {
+            key: 'services',
+            label: 'By service',
+            render: () => breakdownTable(`${id}-services`, details.services,
+              { label: 'Service', renderName: (r) => navLink('services', r.name), scopeOf: (r) => withCollection({ chain, service: r.name }) },
+              `${displayName(chain)} by service`),
+          },
+          {
+            key: 'users',
+            label: 'By user',
+            render: () => breakdownTable(`${id}-users`, details.users,
+              { label: 'User', renderName: (r) => navLink('users', r.name), scopeOf: (r) => withCollection({ chain, user: r.name }) },
+              `${displayName(chain)} by user`),
+          },
+          {
+            key: 'collections',
+            label: 'By collection',
+            render: () => breakdownTable(`${id}-collections`, details.collections,
+              { label: 'Collection', renderName: (r) => collectionLink(r.name), scopeOf: (r) => ({ chain, collection: r.name || undefined }) },
+              `${displayName(chain)} by collection`),
+          },
+        ]))));
+  renderCompletionsCard(completions, details, 'Work items completed', withCollection({ chain }));
+  renderDurationCard(durations, details, 'Work item duration');
+}
+
+/**
+ * Renders the details of an expanded download site
+ * @param {HTMLElement} container - the detail container
+ * @param {string} host - the host
+ * @param {object} details - the details from the API
+ */
+function renderDownloadSiteDetails(container, host, details) {
+  const { totals, series, range } = details;
+  const id = detailId('downloads', host);
+  const downloads = h('div', { className: 'viz-card' });
+  const times = h('div', { className: 'viz-card' });
+  container.replaceChildren(
+    h('p', { className: 'detail-summary' },
+      `${formatCount(totals.downloads)} downloads · ${formatSize(totals.bytes / BYTES_PER_MB)} · `
+      + `avg ${formatDuration(totals.avgDownloadMs)} · max ${formatDuration(totals.maxDownloadMs)} · `
+      + `${formatCount(totals.workItems)} work items, ${formatPercent(totals.successRate)} success`),
+    h('div', { className: 'row g-3' },
+      h('div', { className: 'col-xl-6' }, downloads),
+      h('div', { className: 'col-xl-6' }, times),
+      h('div', { className: 'col-12' },
         h('h4', { className: 'detail-heading', textContent: 'By service' }),
-        table(['Service', 'Compute time', 'Completed', 'Failed', 'Success', 'Avg', 'Ready', 'Est. backlog compute', 'Est. time to clear', 'Running'],
-          details.services.map((svc) => [
-            h('span', { className: 'font-monospace small', textContent: svc.name }), formatComputeTime(svc.computeMs),
-            formatCount(svc.total), statusCount(svc.counts.failed, 'failed', { service: svc.name, user: username }),
-            successRateCell(svc.successRate),
-            formatDuration(svc.avgDurationMs), formatCount(svc.live.ready), backlogCompute(svc.live),
-            backlogClear(svc.live), formatCount(svc.live.running)]),
-          { caption: `${username} by service`, numeric: [1, 2, 3, 4, 5, 6, 7, 8, 9] }))));
-  renderCompletionsCard(completions, details, 'Work items completed', { user: username });
+        sortableTable({
+          id: `${id}-services`,
+          caption: `${host} by service`,
+          rows: details.services,
+          defaultSort: { key: 'downloads', dir: 'desc' },
+          columns: [
+            { key: 'name', label: 'Service', sortValue: (r) => r.name, render: (r) => navLink('services', r.name) },
+            ...DOWNLOAD_COLUMNS.filter((c) => !['host', 'services'].includes(c.key)),
+          ],
+        }))));
+  const xLabel = (i) => formatTimeLabel(new Date(series[i].t), spanOf(range));
+  const tooltipTitle = (i) => bucketTitle(range, series[i].t);
+  const seriesTable = (title, columns) => () => sortableTable({
+    id: `${id}-${cssId(title)}`,
+    caption: title,
+    rows: series,
+    defaultSort: { key: 't', dir: 'asc' },
+    columns: [{ key: 't', label: 'Time', sortValue: (p) => new Date(p.t).getTime(), render: (p) => bucketTitle(range, p.t) }, ...columns],
+  });
+  chartCard(downloads, {
+    title: 'Downloads',
+    subtitle: `Per ${describeBucket(range.bucketMs)}`,
+    renderChart: (el) => columnChart(el, {
+      count: series.length, series: DOWNLOAD_SERIES, valueAt: (i, key) => series[i][key], xLabel, tooltipTitle,
+      formatValue: formatCount, formatTick: formatCompact, tickStep: niceCountStep, ariaLabel: `Downloads from ${host}`,
+    }),
+    renderTable: seriesTable('Downloads', [
+      { key: 'downloads', label: 'Downloads', numeric: true, sortValue: (p) => p.downloads, render: (p) => formatCount(p.downloads) },
+      { key: 'bytes', label: 'Data', numeric: true, sortValue: (p) => p.bytes, render: (p) => formatSize(p.bytes / BYTES_PER_MB) },
+    ]),
+  });
+  chartCard(times, {
+    title: 'Download time',
+    subtitle: 'Average time per download',
+    legend: legend(DOWNLOAD_TIME_SERIES, 'line'),
+    renderChart: (el) => lineChart(el, {
+      count: series.length, series: DOWNLOAD_TIME_SERIES, valueAt: (i, key) => series[i][key], xLabel, tooltipTitle,
+      formatValue: formatDuration, formatTick: (v) => (v === 0 ? '0' : formatDuration(v)), tickStep: niceDurationStep,
+      ariaLabel: `Average download time from ${host}`,
+    }),
+    renderTable: seriesTable('Download time', [
+      { key: 'avg', label: 'Average download time', numeric: true, sortValue: (p) => p.avgDownloadMs ?? -1, render: (p) => formatDuration(p.avgDownloadMs) },
+    ]),
+  });
 }
 
 /**
@@ -1198,11 +1998,18 @@ function renderAll() {
   renderStatus();
   renderKpis();
   renderCharts();
-  renderServices();
   renderJobs();
   renderRunningJobs();
   renderUserServiceOptions();
-  renderUsers();
+  renderCollectionOptions();
+  renderTab();
+}
+
+/**
+ * Re-renders everything shown from the loaded data, e.g. after a display option changes
+ */
+function rerender() {
+  if (state.summary) renderAll();
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1235,6 +2042,9 @@ function syncControls() {
   const params = rangeParams();
   if (state.range.preset === DEFAULT_PRESET) params.delete('range');
   if (state.refreshSeconds) params.set('refresh', String(state.refreshSeconds));
+  if (state.tab !== DEFAULT_TAB) params.set('tab', state.tab);
+  if (state.collection) params.set('collection', state.collection);
+  if (state.showCanceled) params.set('canceled', 'true');
   const qs = params.toString();
   window.history.replaceState(null, '', `${window.location.pathname}${qs ? `?${qs}` : ''}`);
 }
@@ -1263,6 +2073,30 @@ function selectRange(range) {
 }
 
 /**
+ * Selects a breakdown tab
+ * @param {string} tab - the tab
+ */
+function selectTab(tab) {
+  state.tab = tab;
+  syncControls();
+  renderTab();
+  if (state.staleTabs.has(tab) || !state.lists[tab]) loadTab(tab);
+}
+
+/**
+ * Filters the service chain, service, and user tabs to a collection, and reloads them
+ * @param {string} collection - the collection concept ID, or '' for every collection
+ */
+function setCollection(collection) {
+  state.collection = collection.trim();
+  document.getElementById('collectionFilter').value = state.collection;
+  syncControls();
+  // the download sites aren't filtered by collection
+  for (const tab of ['chains', 'services', 'users']) state.staleTabs.add(tab);
+  if (state.staleTabs.has(state.tab)) loadTab(state.tab);
+}
+
+/**
  * Reads the initial state from the page URL
  */
 function readUrl() {
@@ -1277,6 +2111,10 @@ function readUrl() {
   }
   const refreshSeconds = Number(params.get('refresh'));
   state.refreshSeconds = REFRESH_OPTIONS.includes(refreshSeconds) ? refreshSeconds : 0;
+  const tab = params.get('tab');
+  state.tab = TABS.some((t) => t.key === tab) ? tab : DEFAULT_TAB;
+  state.collection = params.get('collection') ?? '';
+  state.showCanceled = params.get('canceled') === 'true';
 }
 
 /**
@@ -1340,31 +2178,43 @@ function initControls() {
     if (!document.hidden && state.refreshSeconds > 0) refresh();
   });
 
-  document.getElementById('serviceFilter').addEventListener('input', (event) => {
-    state.serviceFilter = event.target.value;
-    if (state.summary) renderServices();
+  document.getElementById('breakdownFilter').addEventListener('input', (event) => {
+    const { tab } = state;
+    state.filters[tab] = event.target.value;
+    if (tab === 'users' || tab === 'chains') {
+      // the API filters these, so it finds rows beyond the top ones - wait for a pause in typing
+      clearTimeout(state.filterTimer);
+      state.filterTimer = setTimeout(() => loadList(tab), 300);
+    } else {
+      renderTab();
+    }
   });
-  document.getElementById('userFilter').addEventListener('input', (event) => {
-    state.userFilter = event.target.value;
-    // wait for a pause in typing before asking the API
-    clearTimeout(state.userFilterTimer);
-    state.userFilterTimer = setTimeout(() => {
-      if (state.users) loadUsers();
-    }, 300);
+  const collectionFilter = document.getElementById('collectionFilter');
+  collectionFilter.value = state.collection;
+  collectionFilter.addEventListener('focus', () => loadCollections());
+  const applyCollection = () => {
+    if (collectionFilter.value.trim() !== state.collection) setCollection(collectionFilter.value);
+  };
+  collectionFilter.addEventListener('change', applyCollection);
+  collectionFilter.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') applyCollection();
   });
   document.getElementById('userService').addEventListener('change', (event) => {
     state.userService = event.target.value;
     // the job columns are hidden with a service, so they can't stay the sort
-    if (state.userService && USER_JOB_COLUMN_KEYS.includes(state.userSort.key)) {
-      state.userSort = { key: 'computeMs', dir: 'desc' };
+    if (state.userService && JOB_COLUMN_KEYS.includes(state.sorts.users.key)) {
+      state.sorts.users = { key: 'computeMs', dir: 'desc' };
     }
-    if (state.users) loadUsers();
+    loadList('users');
   });
   const hideIdle = document.getElementById('hideIdle');
   hideIdle.checked = state.hideIdle;
   hideIdle.addEventListener('change', () => {
     state.hideIdle = hideIdle.checked;
-    if (state.summary) renderServices();
+    // the services are filtered here, and the service chains by the API
+    state.staleTabs.add('chains');
+    if (state.tab === 'chains') loadList('chains');
+    else renderTab();
   });
 
   const statusJobsDialog = document.getElementById('statusJobsDialog');
@@ -1392,5 +2242,6 @@ function initControls() {
 readUrl();
 initControls();
 syncControls();
+renderTabControls();
 scheduleRefresh();
 refresh();
