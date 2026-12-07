@@ -79,6 +79,14 @@
     "active": true,
     "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
   },
+  "GHSA-5qxq-cgm8-6j7r": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
+  "GHSA-343g-5v7x-x325": {
+    "active": true,
+    "notes": "tar < 8 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in tar 8, whose API is incompatible with every node-gyp release; node-gyp only extracts the Node headers tarball downloaded from nodejs.org over HTTPS with checksum verification, never untrusted archives, and the simulator is a developer tool that isn't deployed"
+  },
   "GHSA-c6wh-w8c3-cv3g": {
     "active": true,
     "notes": "glob 7 via sqlite3's build-time dependency node-gyp (also excepted in services/harmony/.nsprc). Fixed only in glob 14.0.6, which dropped the callback/glob.sync API node-gyp uses. The bug only affects absolute ignore patterns when root/cwd contains braces; node-gyp doesn't pass an ignore option, and the simulator is a developer tool that isn't deployed"
