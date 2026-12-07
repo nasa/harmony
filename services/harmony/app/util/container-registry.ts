@@ -173,7 +173,7 @@ async function getAnonymousPullToken(
     return null;
   }
   const body = await response.json();
-  return body.token ?? body.access_token ?? null;
+  return body?.token ?? body?.access_token ?? null;
 }
 
 /**

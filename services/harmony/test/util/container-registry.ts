@@ -29,6 +29,21 @@ function hookFetch(responses: (Response | Error)[]): void {
   });
 }
 
+/**
+ * Check whether an image is reachable before the tests in a describe block run, storing the
+ * result in `this.result`. Must be called after `hookFetch` so the fetch stub is in place.
+ *
+ * @param imageName - The full name of the image including tag
+ */
+function hookIsImageReachable(imageName: string): void {
+  before(async function () {
+    this.result = await isImageReachable(imageName);
+  });
+  after(function () {
+    delete this.result;
+  });
+}
+
 describe('util/container-registry', function () {
   describe('#imageNameToComponents', function () {
     it('parses an image with a registry host', function () {
@@ -85,9 +100,10 @@ describe('util/container-registry', function () {
   describe('#isImageReachable', function () {
     describe('when the registry returns the manifest without authentication', function () {
       hookFetch([new Response(null, { status: 200 })]);
+      hookIsImageReachable('ghcr.io/nasa/my-service:1.0.0');
 
-      it('returns true', async function () {
-        expect(await isImageReachable('ghcr.io/nasa/my-service:1.0.0')).to.be.true;
+      it('returns true', function () {
+        expect(this.result).to.be.true;
       });
 
       it('requests the tag manifest with a HEAD request', function () {
@@ -104,9 +120,10 @@ describe('util/container-registry', function () {
         Response.json({ token: 'anonymous-token' }),
         new Response(null, { status: 200 }),
       ]);
+      hookIsImageReachable('ghcr.io/nasa/my-service:1.0.0');
 
-      it('returns true', async function () {
-        expect(await isImageReachable('ghcr.io/nasa/my-service:1.0.0')).to.be.true;
+      it('returns true', function () {
+        expect(this.result).to.be.true;
       });
 
       it('requests a token for the scope and service in the challenge', function () {
@@ -129,9 +146,10 @@ describe('util/container-registry', function () {
         Response.json({ access_token: 'anonymous-token' }),
         new Response(null, { status: 200 }),
       ]);
+      hookIsImageReachable('ghcr.io/nasa/my-service:1.0.0');
 
-      it('returns true', async function () {
-        expect(await isImageReachable('ghcr.io/nasa/my-service:1.0.0')).to.be.true;
+      it('returns true', function () {
+        expect(this.result).to.be.true;
       });
     });
 
@@ -141,9 +159,10 @@ describe('util/container-registry', function () {
         Response.json({ token: 'anonymous-token' }),
         new Response(null, { status: 200 }),
       ]);
+      hookIsImageReachable('harmonyservices/query-cmr:latest');
 
-      it('returns true', async function () {
-        expect(await isImageReachable('harmonyservices/query-cmr:latest')).to.be.true;
+      it('returns true', function () {
+        expect(this.result).to.be.true;
       });
 
       it('requests pull access to the repository', function () {
@@ -158,17 +177,19 @@ describe('util/container-registry', function () {
         Response.json({ token: 'anonymous-token' }),
         new Response(null, { status: 404 }),
       ]);
+      hookIsImageReachable('ghcr.io/nasa/my-service:1.0.0');
 
-      it('returns false', async function () {
-        expect(await isImageReachable('ghcr.io/nasa/my-service:1.0.0')).to.be.false;
+      it('returns false', function () {
+        expect(this.result).to.be.false;
       });
     });
 
     describe('when the registry requires authentication other than a bearer token', function () {
       hookFetch([new Response(null, { status: 401, headers: { 'WWW-Authenticate': 'Basic realm="registry"' } })]);
+      hookIsImageReachable('registry.example.com/my-service:1.0.0');
 
-      it('returns false', async function () {
-        expect(await isImageReachable('registry.example.com/my-service:1.0.0')).to.be.false;
+      it('returns false', function () {
+        expect(this.result).to.be.false;
       });
 
       it('does not request a token', function () {
@@ -181,25 +202,44 @@ describe('util/container-registry', function () {
         new Response(null, { status: 401, headers: { 'WWW-Authenticate': GHCR_CHALLENGE } }),
         new Response(null, { status: 403 }),
       ]);
+      hookIsImageReachable('ghcr.io/nasa/my-service:1.0.0');
 
-      it('returns false', async function () {
-        expect(await isImageReachable('ghcr.io/nasa/my-service:1.0.0')).to.be.false;
+      it('returns false', function () {
+        expect(this.result).to.be.false;
+      });
+    });
+
+    describe('when the token service returns a null JSON body', function () {
+      hookFetch([
+        new Response(null, { status: 401, headers: { 'WWW-Authenticate': GHCR_CHALLENGE } }),
+        Response.json(null),
+      ]);
+      hookIsImageReachable('ghcr.io/nasa/my-service:1.0.0');
+
+      it('returns false', function () {
+        expect(this.result).to.be.false;
+      });
+
+      it('does not retry the manifest request', function () {
+        expect(this.fetchStub.callCount).to.equal(2);
       });
     });
 
     describe('when the registry cannot be reached', function () {
       hookFetch([new TypeError('fetch failed')]);
+      hookIsImageReachable('ghcr.io/nasa/my-service:1.0.0');
 
-      it('returns false', async function () {
-        expect(await isImageReachable('ghcr.io/nasa/my-service:1.0.0')).to.be.false;
+      it('returns false', function () {
+        expect(this.result).to.be.false;
       });
     });
 
     describe('when the image name has no tag', function () {
       hookFetch([]);
+      hookIsImageReachable('ghcr.io/nasa/my-service');
 
-      it('returns false', async function () {
-        expect(await isImageReachable('ghcr.io/nasa/my-service')).to.be.false;
+      it('returns false', function () {
+        expect(this.result).to.be.false;
       });
 
       it('does not make any requests', function () {
