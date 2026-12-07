@@ -13,6 +13,7 @@ import * as serviceImageTags from '../app/frontends/service-image-tags';
 import { checkServiceExists, checkTag, getImageTagMap, ecrImageNameToComponents, enableServiceDeployment } from '../app/frontends/service-image-tags';
 import HarmonyRequest from '../app/models/harmony-request';
 import ServiceDeployment, { getDeploymentById } from '../app/models/service-deployment';
+import * as containerRegistry from '../app/util/container-registry';
 import db from '../app/util/db';
 import env from '../app/util/env';
 import { objectStoreForProtocol } from '../app/util/object-store';
@@ -709,17 +710,17 @@ describe('Service image endpoint', async function () {
       });
 
       describe('when the image is not an ECR image', async function () {
-        let execStub;
+        let isImageReachableStub;
         hookDescribeImage(null);
 
         before(async function () {
-          // resolve to non-zero exit code meaning script failed
-          execStub = sinon.stub(serviceImageTags, 'asyncExec').callsFake(() => Promise.resolve({ err: { code: 1 } }));
+          // the registry has no manifest for the tag
+          isImageReachableStub = sinon.stub(containerRegistry, 'isImageReachable').resolves(false);
           this.res = await request(this.frontend).put('/service-image-tag/harmony-service-example').use(auth({ username: 'buzz' })).send({ tag: 'foo' });
         });
 
         after(function () {
-          execStub.restore();
+          isImageReachableStub.restore();
           delete this.res;
         });
 
@@ -731,10 +732,37 @@ describe('Service image endpoint', async function () {
           expect(this.res.text).to.equal('ghcr.io/nasa/my-repository:foo is unreachable');
         });
       });
+
+      describe('when the image registry host includes a port', async function () {
+        let isImageReachableStub;
+        let originalImage;
+        hookDescribeImage(null);
+
+        before(async function () {
+          originalImage = process.env.HARMONY_SERVICE_EXAMPLE_IMAGE;
+          process.env.HARMONY_SERVICE_EXAMPLE_IMAGE = 'localhost:5000/nasa/my-repository:my-tag';
+          isImageReachableStub = sinon.stub(containerRegistry, 'isImageReachable').resolves(false);
+          this.res = await request(this.frontend).put('/service-image-tag/harmony-service-example').use(auth({ username: 'buzz' })).send({ tag: 'foo' });
+        });
+
+        after(function () {
+          isImageReachableStub.restore();
+          process.env.HARMONY_SERVICE_EXAMPLE_IMAGE = originalImage;
+          delete this.res;
+        });
+
+        it('checks the image with only the tag replaced', async function () {
+          expect(isImageReachableStub.calledOnceWith('localhost:5000/nasa/my-repository:foo')).to.be.true;
+        });
+
+        it('returns a meaningful error message', async function () {
+          expect(this.res.text).to.equal('localhost:5000/nasa/my-repository:foo is unreachable');
+        });
+      });
     });
 
     describe('when the user is in the deployers group and a valid tag is sent in the request', async function () {
-      let execStub;
+      let isImageReachableStub;
       let link = null;
       let deploymentId = null;
       hookDescribeImage({
@@ -744,8 +772,8 @@ describe('Service image endpoint', async function () {
 
       before(async function () {
         execDeployScriptStub.restore();
-        // resolve without error meaning script executed OK
-        execStub = sinon.stub(serviceImageTags, 'asyncExec').callsFake(() => Promise.resolve({}));
+        // the registry has a manifest for the tag
+        isImageReachableStub = sinon.stub(containerRegistry, 'isImageReachable').resolves(true);
 
         // Stub out the exec function to simulate successful execution
         // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -757,7 +785,7 @@ describe('Service image endpoint', async function () {
       });
 
       after(function () {
-        execStub.restore();
+        isImageReachableStub.restore();
         execDeployScriptStub.restore();
         delete this.res;
       });
@@ -806,7 +834,7 @@ describe('Service image endpoint', async function () {
     });
 
     describe('when the user is in the core permissions group and a valid tag is sent in the request', async function () {
-      let execStub;
+      let isImageReachableStub;
       let link = null;
       let deploymentId = null;
 
@@ -817,8 +845,8 @@ describe('Service image endpoint', async function () {
 
       before(async function () {
         execDeployScriptStub.restore();
-        // resolve without error meaning script executed OK
-        execStub = sinon.stub(serviceImageTags, 'asyncExec').callsFake(() => Promise.resolve({}));
+        // the registry has a manifest for the tag
+        isImageReachableStub = sinon.stub(containerRegistry, 'isImageReachable').resolves(true);
 
         // Stub out the exec function to simulate successful execution
         // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -830,7 +858,7 @@ describe('Service image endpoint', async function () {
       });
 
       after(function () {
-        execStub.restore();
+        isImageReachableStub.restore();
         execDeployScriptStub.restore();
         delete this.res;
       });
@@ -1195,7 +1223,7 @@ describe('Service image endpoint', async function () {
         });
 
         describe('when deploy service when service deployment is enabled', async function () {
-          let execStub;
+          let isImageReachableStub;
           let execDeployScriptStub: sinon.SinonStub;
           let linkDeploymentId = null;
           let statusPath = null;
@@ -1206,8 +1234,8 @@ describe('Service image endpoint', async function () {
           });
 
           before(async function () {
-            // resolve without error meaning script executed OK
-            execStub = sinon.stub(serviceImageTags, 'asyncExec').callsFake(() => Promise.resolve({}));
+            // the registry has a manifest for the tag
+            isImageReachableStub = sinon.stub(containerRegistry, 'isImageReachable').resolves(true);
 
             // Stub out the exec function to simulate successful execution
             // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -1219,7 +1247,7 @@ describe('Service image endpoint', async function () {
           });
 
           after(function () {
-            execStub.restore();
+            isImageReachableStub.restore();
             execDeployScriptStub.restore();
             delete this.res;
           });
@@ -1325,7 +1353,7 @@ describe('Service self-deployment successful', async function () {
   hookServersStartStop({ USE_EDL_CLIENT_APP: true });
 
   describe('Update service image successful', function () {
-    let execStub;
+    let isImageReachableStub;
     let execDeployScriptStub: sinon.SinonStub;
     let link = null;
     let linkDeploymentId = null;
@@ -1337,8 +1365,8 @@ describe('Service self-deployment successful', async function () {
     });
 
     before(async function () {
-      // resolve without error meaning script executed OK
-      execStub = sinon.stub(serviceImageTags, 'asyncExec').callsFake(() => Promise.resolve({}));
+      // the registry has a manifest for the tag
+      isImageReachableStub = sinon.stub(containerRegistry, 'isImageReachable').resolves(true);
 
       // Stub out the exec function to simulate successful execution
       // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -1350,7 +1378,7 @@ describe('Service self-deployment successful', async function () {
     });
 
     after(function () {
-      execStub.restore();
+      isImageReachableStub.restore();
       execDeployScriptStub.restore();
       delete this.res;
     });
@@ -1486,7 +1514,7 @@ describe('Service self-deployment failure', async function () {
   hookServersStartStop({ USE_EDL_CLIENT_APP: true });
 
   describe('Update service image failed', function () {
-    let execStub;
+    let isImageReachableStub;
     let execDeployScriptStub: sinon.SinonStub;
     let link = null;
     let linkDeploymentId = null;
@@ -1499,8 +1527,8 @@ describe('Service self-deployment failure', async function () {
     });
 
     before(async function () {
-      // resolve without error meaning script executed OK
-      execStub = sinon.stub(serviceImageTags, 'asyncExec').callsFake(() => Promise.resolve({}));
+      // the registry has a manifest for the tag
+      isImageReachableStub = sinon.stub(containerRegistry, 'isImageReachable').resolves(true);
 
       // Stub out the exec function to simulate failed execution
       // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -1513,7 +1541,7 @@ describe('Service self-deployment failure', async function () {
     });
 
     after(async function () {
-      execStub.restore();
+      isImageReachableStub.restore();
       execDeployScriptStub.restore();
       await enableServiceDeployment('');
       delete this.res;
@@ -1636,7 +1664,7 @@ describe('execDeployScript dispatcher', async function () {
   describe('when tfDeployFrontendToEks is not set (EC2 path)', function () {
     let envCicdStub;
     let runDeployJobStub: sinon.SinonStub;
-    let execStub;
+    let isImageReachableStub;
     let execDeployScriptStub: sinon.SinonStub;
     let linkDeploymentId = null;
 
@@ -1648,7 +1676,7 @@ describe('execDeployScript dispatcher', async function () {
     before(async function () {
       envCicdStub = stub(env, 'tfDeployFrontendToEks').get(() => false);
       runDeployJobStub = sinon.stub(serviceImageTags, 'runDeployJob');
-      execStub = sinon.stub(serviceImageTags, 'asyncExec').callsFake(() => Promise.resolve({}));
+      isImageReachableStub = sinon.stub(containerRegistry, 'isImageReachable').resolves(true);
 
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       execDeployScriptStub = sinon.stub(require('child_process'), 'exec');
@@ -1661,7 +1689,7 @@ describe('execDeployScript dispatcher', async function () {
     after(function () {
       envCicdStub.restore();
       runDeployJobStub.restore();
-      execStub.restore();
+      isImageReachableStub.restore();
       execDeployScriptStub.restore();
       delete this.res;
     });
@@ -2018,7 +2046,7 @@ describe('Service self-deployment with cookie-secret', async function () {
   });
 
   describe('when correct cookie-secret header is provided', async function () {
-    let execStub;
+    let isImageReachableStub;
     let execDeployScriptStub: sinon.SinonStub;
     let link = null;
     let linkDeploymentId = null;
@@ -2030,8 +2058,8 @@ describe('Service self-deployment with cookie-secret', async function () {
     });
 
     before(async function () {
-      // resolve without error meaning script executed OK
-      execStub = sinon.stub(serviceImageTags, 'asyncExec').callsFake(() => Promise.resolve({}));
+      // the registry has a manifest for the tag
+      isImageReachableStub = sinon.stub(containerRegistry, 'isImageReachable').resolves(true);
 
       // Stub out the exec function to simulate successful execution
       // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -2045,7 +2073,7 @@ describe('Service self-deployment with cookie-secret', async function () {
     });
 
     after(function () {
-      execStub.restore();
+      isImageReachableStub.restore();
       execDeployScriptStub.restore();
       delete this.res;
     });
