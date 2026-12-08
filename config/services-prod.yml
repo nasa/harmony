@@ -519,9 +519,9 @@ https://cmr.earthdata.nasa.gov:
       #### CONCatenation SErvice (CONCISE)
       * Service capable of "concatenating" multiple netCDF files into a single netCDF file.
       The resulting file has an extra dimension with size equal to the number of input files, where each slice in that dimension corresponds to the data from one of the input files.
-      #### CASPER 
+      #### CASPER
       * Service that converts NetCDF file into CSV format by grouping the variables by their coordinates and outputs each group into a separate CSV file.
-      
+
     data_operation_version: '0.22.0'
     type:
       <<: *default-turbo-config
@@ -622,7 +622,7 @@ https://cmr.earthdata.nasa.gov:
         bbox: false
         variable: true
         temporal: false
-        dimension: true        
+        dimension: true
       output_formats:
         - image/png
         - image/jpeg
@@ -697,6 +697,28 @@ https://cmr.earthdata.nasa.gov:
       - image: !Env ${HARMONY_METADATA_ANNOTATOR_IMAGE}
       - image: !Env ${NET2COG_IMAGE}
 
+  - name: harmony-flow
+    description: |
+      NASA Harmony API Service for creating vector flow textures for use in particle flow visualizations. https://github.com/jackiryan/harmony-flow-py
+    data_operation_version: '0.22.0'
+    type:
+      <<: *default-turbo-config
+      params:
+        <<: *default-turbo-params
+        env:
+          <<: *default-turbo-env
+          STAGING_PATH: public/harmony/harmony-flow-py
+    umm_s: S4445418948-POCLOUD
+    capabilities:
+      subsetting:
+        variable: true
+      output_formats:
+        - image/png
+    steps:
+      - image: !Env ${QUERY_CMR_IMAGE}
+        is_sequential: true
+      - image: !Env ${HARMONY_FLOW_IMAGE}
+
   - name: nasa/harmony-gdal-adapter
     description: |
       Service translating Harmony operations to GDAL commands.
@@ -722,7 +744,7 @@ https://cmr.earthdata.nasa.gov:
     steps:
       - image: !Env ${QUERY_CMR_IMAGE}
         is_sequential: true
-      - image: !Env ${HARMONY_GDAL_ADAPTER_IMAGE} 
+      - image: !Env ${HARMONY_GDAL_ADAPTER_IMAGE}
 
   - name: giovanni-averaging-service
     description: |
