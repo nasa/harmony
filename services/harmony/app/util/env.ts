@@ -110,6 +110,10 @@ class HarmonyServerEnv extends HarmonyEnv {
   objectSizeRequestTimeoutMs: number;
 
   @IsInt()
+  @Min(0)
+  objectSizeRequestTimeoutRetries: number;
+
+  @IsInt()
   @Min(1)
   objectSizeRequestConcurrency: number;
 

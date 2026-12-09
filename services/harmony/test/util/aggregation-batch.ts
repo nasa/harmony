@@ -1,4 +1,4 @@
-import axios from 'axios';
+import axios, { AxiosError } from 'axios';
 import { expect } from 'chai';
 import { describe, it } from 'mocha';
 import * as sinon from 'sinon';
@@ -83,6 +83,59 @@ describe('util/aggregation-batch', function () {
       headStub = sinon.stub(axios, 'head').rejects(new Error('Request failed with status code 405'));
       expect(await sizeOfObject('https://example.com/a.nc', 'token', logger)).to.equal(0);
     });
+
+    it('does not retry HEAD requests that fail for reasons other than a timeout', async function () {
+      headStub = sinon.stub(axios, 'head')
+        .rejects(new AxiosError('Request failed with status code 405', 'ERR_BAD_REQUEST'));
+      expect(await sizeOfObject('https://example.com/a.nc', 'token', logger)).to.equal(0);
+      expect(headStub.callCount).to.equal(1);
+    });
+
+    describe('when HEAD requests time out', function () {
+      let retriesStub: SinonStub;
+      before(function () {
+        retriesStub = sinon.stub(env, 'objectSizeRequestTimeoutRetries').get(() => 2);
+      });
+      after(function () {
+        retriesStub.restore();
+      });
+
+      const timeoutError = (): AxiosError => new AxiosError('timeout of 10000ms exceeded', 'ECONNABORTED');
+
+      it('retries and returns the size once a request succeeds', async function () {
+        headStub = sinon.stub(axios, 'head');
+        headStub.onCall(0).rejects(timeoutError());
+        headStub.onCall(1).rejects(timeoutError());
+        headStub.onCall(2).resolves({ headers: { 'content-length': '42' } });
+        expect(await sizeOfObject('https://example.com/a.nc', 'token', logger)).to.equal(42);
+        expect(headStub.callCount).to.equal(3);
+      });
+
+      it('returns 0 once the retries are exhausted', async function () {
+        headStub = sinon.stub(axios, 'head').rejects(timeoutError());
+        expect(await sizeOfObject('https://example.com/a.nc', 'token', logger)).to.equal(0);
+        expect(headStub.callCount).to.equal(3);
+      });
+
+      it('retries ETIMEDOUT errors too', async function () {
+        headStub = sinon.stub(axios, 'head');
+        headStub.onCall(0).rejects(new AxiosError('timeout', 'ETIMEDOUT'));
+        headStub.onCall(1).resolves({ headers: { 'content-length': '7' } });
+        expect(await sizeOfObject('https://example.com/a.nc', 'token', logger)).to.equal(7);
+        expect(headStub.callCount).to.equal(2);
+      });
+
+      it('makes a single attempt when retries are set to 0', async function () {
+        const zeroRetriesStub = sinon.stub(env, 'objectSizeRequestTimeoutRetries').get(() => 0);
+        try {
+          headStub = sinon.stub(axios, 'head').rejects(timeoutError());
+          expect(await sizeOfObject('https://example.com/a.nc', 'token', logger)).to.equal(0);
+          expect(headStub.callCount).to.equal(1);
+        } finally {
+          zeroRetriesStub.restore();
+        }
+      });
+    });
   });
 
   describe('resultItemSizes', function () {
@@ -140,6 +193,36 @@ describe('util/aggregation-batch', function () {
       const update = { results: ['s3://b/catalog0.json'] } as WorkItemUpdate;
       expect(await resultItemSizes(update, operation, logger, false)).to.eql([101 + 102]);
       expect(sizeOfObjectStub.callCount).to.equal(2);
+    });
+
+    it('stops reading catalogs after a read fails and rethrows the original error', async function () {
+      const concurrencyStub = sinon.stub(env, 'objectSizeRequestConcurrency').get(() => 2);
+      try {
+        const readError = new Error('catalog1 read failed');
+        let finishedReads = 0;
+        readCatalogItemsStub.callsFake(async (url: string) => {
+          if (url.includes('catalog1.')) {
+            throw readError;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          finishedReads += 1;
+          return [queryCmrItem(0)];
+        });
+        const manyResults = Array.from({ length: 10 }, (_, i) => `s3://b/catalog${i}.json`);
+        let caught: unknown;
+        try {
+          await resultItemSizes({ results: manyResults } as WorkItemUpdate, operation, logger, true);
+        } catch (e) {
+          caught = e;
+        }
+        expect(caught).to.equal(readError);
+        // catalog0 was already in flight and finishes; nothing after the failure is started
+        expect(readCatalogItemsStub.callCount).to.equal(2);
+        expect(finishedReads).to.equal(1);
+        expect(sizeOfObjectStub.callCount).to.equal(0);
+      } finally {
+        concurrencyStub.restore();
+      }
     });
 
     it('limits the number of concurrent lookups', async function () {

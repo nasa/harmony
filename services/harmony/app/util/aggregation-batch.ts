@@ -1,6 +1,6 @@
 // functions used for creating batches of inputs to aggregation steps
 
-import axios from 'axios';
+import axios, { AxiosResponse } from 'axios';
 import { v4 as uuid } from 'uuid';
 import { Logger } from 'winston';
 
@@ -23,7 +23,45 @@ import WorkflowStep from '../models/workflow-steps';
 import { Transaction } from '../util/db';
 
 /**
- * Get the size in bytes of the object at the given url
+ * Whether the error is from an HTTP request that timed out
+ *
+ * @param e - the error
+ * @returns true if the error is an axios timeout error
+ */
+function isTimeoutError(e: unknown): boolean {
+  return axios.isAxiosError(e) && (e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT');
+}
+
+/**
+ * Make a HEAD request for the given url, retrying up to `objectSizeRequestTimeoutRetries`
+ * times if the request times out. Any other error is thrown immediately.
+ *
+ * @param url - the url of the object
+ * @param headers - the headers to send with the request
+ * @param logger - a Logger instance
+ * @returns the HEAD response
+ */
+async function headWithTimeoutRetries(
+  url: string, headers: Record<string, string>, logger: Logger,
+): Promise<AxiosResponse> {
+  const retries = env.objectSizeRequestTimeoutRetries;
+  const config = { headers, timeout: env.objectSizeRequestTimeoutMs };
+  for (let attempt = 1; attempt <= retries; attempt += 1) {
+    try {
+      return await axios.head(url, config);
+    } catch (e) {
+      if (!isTimeoutError(e)) {
+        throw e;
+      }
+      logger.warn(`HEAD request for ${url} timed out, retrying (retry ${attempt} of ${retries})`);
+    }
+  }
+  return axios.head(url, config);
+}
+
+/**
+ * Get the size in bytes of the object at the given url. Returns 0 if the size cannot be
+ * determined, including when an HTTP request still times out after its retries.
  *
  * @param url - the url of the object
  * @param token - the access token for the user's request
@@ -47,7 +85,7 @@ export async function sizeOfObject(url: string, token: string, logger: Logger): 
       default:
 
         const headers = token ? { authorization: `Bearer ${token}` } : {};
-        res = await axios.head(url, { headers: headers, timeout: env.objectSizeRequestTimeoutMs });
+        res = await headWithTimeoutRetries(url, headers, logger);
         result = parseInt(res.headers['content-length'], 10);
         if (Number.isNaN(result)) {
           logger.warn(`No Content-Length returned for ${url}`);
@@ -65,7 +103,9 @@ export async function sizeOfObject(url: string, token: string, logger: Logger): 
 }
 
 /**
- * Map the inputs through the given async function with at most `concurrency` calls in flight
+ * Map the inputs through the given async function with at most `concurrency` calls in flight.
+ * If a call fails no further inputs are started, and once the calls already in flight have
+ * finished the first error is rethrown.
  *
  * @param inputs - the values to map
  * @param concurrency - the maximum number of concurrent calls to `fn`
@@ -79,15 +119,23 @@ async function mapWithConcurrency<T, R>(
 ): Promise<R[]> {
   const results: R[] = new Array(inputs.length);
   let next = 0;
+  let failure: { error: unknown } | undefined;
   const worker = async (): Promise<void> => {
-    while (next < inputs.length) {
+    while (!failure && next < inputs.length) {
       const index = next;
       next += 1;
-      results[index] = await fn(inputs[index], index);
+      try {
+        results[index] = await fn(inputs[index], index);
+      } catch (error) {
+        failure ??= { error };
+      }
     }
   };
   const workerCount = Math.min(concurrency, inputs.length);
   await Promise.all(Array.from({ length: workerCount }, worker));
+  if (failure) {
+    throw failure.error;
+  }
   return results;
 }
 
