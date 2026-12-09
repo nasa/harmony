@@ -106,6 +106,14 @@ class HarmonyServerEnv extends HarmonyEnv {
   maxBatchSizeInBytes: number;
 
   @IsInt()
+  @Min(1)
+  objectSizeRequestTimeoutMs: number;
+
+  @IsInt()
+  @Min(1)
+  objectSizeRequestConcurrency: number;
+
+  @IsInt()
   @Min(0)
   workItemRetryLimit: number;
 
