@@ -127,6 +127,10 @@ MAX_BATCH_SIZE_IN_BYTES=5000000000
 # The timeout in ms for each HEAD request used to look up the size of a work item output file
 OBJECT_SIZE_REQUEST_TIMEOUT_MS=10000
 
+# The number of times to retry a HEAD request for a work item output file's size that timed out.
+# A size that cannot be determined after the retries is recorded as 0.
+OBJECT_SIZE_REQUEST_TIMEOUT_RETRIES=2
+
 # The maximum number of concurrent requests used to look up the sizes of work item outputs
 OBJECT_SIZE_REQUEST_CONCURRENCY=20
 
