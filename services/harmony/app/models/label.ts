@@ -137,6 +137,34 @@ export async function getLabelsForJob(
 }
 
 /**
+ * Returns the labels for each of the given jobs
+ * @param trx - the transaction to use for querying
+ * @param jobIds - the UUIDs associated with the jobs
+ *
+ * @returns A promise that resolves to a map of job ID to an array of label strings, sorted
+ * by value. Jobs with no labels are not included in the map.
+ */
+export async function getLabelsForJobs(
+  trx: Transaction,
+  jobIds: string[],
+): Promise<Record<string, string[]>> {
+  const labelsByJob: Record<string, string[]> = {};
+  if (jobIds.length === 0) return labelsByJob;
+
+  const rows = await trx(JOBS_LABELS_TABLE)
+    .whereIn(`${JOBS_LABELS_TABLE}.job_id`, jobIds)
+    .innerJoin(LABELS_TABLE, `${JOBS_LABELS_TABLE}.label_id`, '=', `${LABELS_TABLE}.id`)
+    .orderBy([`${LABELS_TABLE}.value`])
+    .select([`${JOBS_LABELS_TABLE}.job_id`, `${LABELS_TABLE}.value`]);
+
+  for (const row of rows) {
+    (labelsByJob[row.job_id] ??= []).push(row.value);
+  }
+
+  return labelsByJob;
+}
+
+/**
  * Returns the labels for a given user
  * @param trx - the transaction to use for querying
  * @param username - the username associated with the labels
