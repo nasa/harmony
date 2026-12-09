@@ -9,7 +9,7 @@ import { truncateString } from '@harmony/util/string';
 import JobLink, { getLinksForJob, JobLinkOrRecord } from './job-link';
 import JobMessage from './job-message';
 import {
-  getLabelsForJob, getLabelsForJobs, JOBS_LABELS_TABLE, LABELS_TABLE, setLabelsForJob,
+  getLabelIds, getLabelsForJob, getLabelsForJobs, JOBS_LABELS_TABLE, setLabelsForJob,
 } from './label';
 import DBRecord from './record';
 import { setReadyCountToZero } from './user-work';
@@ -617,15 +617,19 @@ export class Job extends DBRecord implements JobRecord {
           constraints?.orderBy?.value ?? 'desc')
         .modify((queryBuilder) => modifyQuery(queryBuilder, constraints));
       if (constraints.labels) { // Requesting to limit the jobs based on the provided labels
-        // Correlated EXISTS so that the label filter is checked per candidate job. An uncorrelated
-        // subquery would materialize every job with the label across all users, which is very
-        // slow for common labels such as the 'harmony-py' label added by harmony-py by default.
+        // Look up the label ids first and filter on them directly rather than joining to the
+        // labels table. With a join the planner cannot tell how many jobs a label is attached to
+        // and assumes an average label, so for common labels such as 'harmony-py' (added by
+        // harmony-py by default) it picks a plan that reads every job with that label across all
+        // users. With literal ids it uses the per-label statistics and picks a per-user plan.
+        // If none of the labels exist, the empty whereIn below matches no jobs.
+        const labelIds = await getLabelIds(tx, constraints.labels);
+        // Correlated EXISTS so that the label filter is checked per candidate job
         query = query.whereExists(function () {
           void this.select(tx.raw('1'))
             .from(`${JOBS_LABELS_TABLE} as label_filter_jl`)
-            .innerJoin(`${LABELS_TABLE} as label_filter_l`, 'label_filter_jl.label_id', '=', 'label_filter_l.id')
             .whereColumn('label_filter_jl.job_id', '=', `${Job.table}.jobID`)
-            .whereIn('label_filter_l.value', constraints.labels);
+            .whereIn('label_filter_jl.label_id', labelIds);
         });
       }
     } else {
