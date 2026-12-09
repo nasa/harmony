@@ -124,6 +124,12 @@ MAX_BULK_JOB_STATUS_IDS=2000
 # The upper limit on the combined sizes of all the files in a batch
 MAX_BATCH_SIZE_IN_BYTES=5000000000
 
+# The timeout in ms for each HEAD request used to look up the size of a work item output file
+OBJECT_SIZE_REQUEST_TIMEOUT_MS=10000
+
+# The maximum number of concurrent requests used to look up the sizes of work item outputs
+OBJECT_SIZE_REQUEST_CONCURRENCY=20
+
 # Bamboo release
 RELEASE_VERSION=0.0.0
 
