@@ -165,6 +165,27 @@ export async function getLabelsForJobs(
 }
 
 /**
+ * Returns the ids of the labels with the given values
+ * @param trx - the transaction to use for querying
+ * @param values - the label values to look up
+ *
+ * @returns A promise that resolves to an array of label ids. Values that do not match an
+ * existing label are ignored.
+ */
+export async function getLabelIds(
+  trx: Transaction,
+  values: string[],
+): Promise<number[]> {
+  if (values.length === 0) return [];
+
+  const rows = await trx(LABELS_TABLE)
+    .select('id')
+    .whereIn('value', values);
+
+  return rows.map((row) => row.id);
+}
+
+/**
  * Returns the labels for a given user
  * @param trx - the transaction to use for querying
  * @param username - the username associated with the labels
