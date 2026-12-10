@@ -82,6 +82,52 @@ describe('service-comparison.ts', function () {
     });
   });
 
+  describe('validateCapabilityKeys', function () {
+    const validateCapabilityKeysFn = allConfigValidations[1];
+
+    it('returns no errors when capabilities only contains known keys', function () {
+      const config: ServiceConfig<unknown> = {
+        capabilities: {
+          subsetting: { bbox: true, variable: true },
+          averaging: { time: true },
+          output_formats: ['image/tiff'],
+          reprojection: true,
+        },
+        requirements: [{ format: ['image/tiff'] }],
+      };
+      expect(validateCapabilityKeysFn(config)).to.eql([]);
+    });
+
+    it('returns no errors when the service has no capabilities', function () {
+      expect(validateCapabilityKeysFn({ name: 'no-capabilities' })).to.eql([]);
+    });
+
+    it('returns an error for requirements indented under capabilities', function () {
+      const config = {
+        capabilities: {
+          output_formats: ['image/tiff', 'image/png'],
+          requirements: [{ format: ['image/png'] }],
+        },
+      } as ServiceConfig<unknown>;
+      expect(validateCapabilityKeysFn(config)).to.eql([
+        "Unknown key 'requirements' in capabilities will be ignored. Check its spelling and indentation.",
+      ]);
+    });
+
+    it('returns errors for unknown keys in subsetting and averaging', function () {
+      const config = {
+        capabilities: {
+          subsetting: { bbox: true, shapefile: true },
+          averaging: { time: true, spatial: true },
+        },
+      } as ServiceConfig<unknown>;
+      expect(validateCapabilityKeysFn(config)).to.eql([
+        "Unknown key 'shapefile' in capabilities.subsetting will be ignored. Check its spelling and indentation.",
+        "Unknown key 'spatial' in capabilities.averaging will be ignored. Check its spelling and indentation.",
+      ]);
+    });
+  });
+
   describe('validateConcatenation', async function () {
     const validateConcatenationFn = allValidations[3];
     describe('when concatenate by default is true for the Harmony config and false for the UMM-S record', async function () {
