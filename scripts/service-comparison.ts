@@ -130,10 +130,50 @@ function validateFormatRequirements(harmonyConfig: ServiceConfig<unknown>): stri
   return getFormatRequirementMismatches(harmonyConfig);
 }
 
+// The keys allowed in capabilities and its nested objects. Keep in sync with ServiceCapabilities.
+const knownCapabilityKeys = {
+  capabilities: [
+    'concatenation', 'concatenate_by_default', 'subsetting', 'averaging', 'output_formats',
+    'reprojection', 'extend', 'default_extend_dimensions', 'all_collections',
+  ],
+  subsetting: ['dimension', 'bbox', 'shape', 'temporal', 'variable', 'multiple_variable'],
+  averaging: ['time', 'area'],
+};
+
+/**
+ * Validates that capabilities only contains known keys. An unknown key is silently ignored by
+ * harmony, e.g., a `requirements` block indented under capabilities instead of at the service level
+ *
+ * @param harmonyConfig - The service configuration defined in harmony services.yml
+ * @returns a list of validation failure messages
+ */
+function validateCapabilityKeys(harmonyConfig: ServiceConfig<unknown>): string[] {
+  const { capabilities } = harmonyConfig;
+  const sections = {
+    capabilities,
+    subsetting: capabilities?.subsetting,
+    averaging: capabilities?.averaging,
+  };
+  const messages = [];
+  for (const [section, value] of Object.entries(sections)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      continue;
+    }
+    const field = section === 'capabilities' ? section : `capabilities.${section}`;
+    for (const key of Object.keys(value)) {
+      if (!knownCapabilityKeys[section].includes(key)) {
+        messages.push(`Unknown key '${key}' in ${field} will be ignored. Check its spelling and indentation.`);
+      }
+    }
+  }
+  return messages;
+}
+
 // Validations of the services.yml configuration alone, run for every service including those
 // without a UMM-S record
 export const allConfigValidations = [
   validateFormatRequirements,
+  validateCapabilityKeys,
 ];
 
 /**
