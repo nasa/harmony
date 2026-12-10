@@ -622,15 +622,22 @@ export class Job extends DBRecord implements JobRecord {
         // and assumes an average label, so for common labels such as 'harmony-py' (added by
         // harmony-py by default) it picks a plan that reads every job with that label across all
         // users. With literal ids it uses the per-label statistics and picks a per-user plan.
-        // If none of the labels exist, the empty whereIn below matches no jobs.
-        const labelIds = await getLabelIds(tx, constraints.labels);
-        // Correlated EXISTS so that the label filter is checked per candidate job
-        query = query.whereExists(function () {
-          void this.select(tx.raw('1'))
-            .from(`${JOBS_LABELS_TABLE} as label_filter_jl`)
-            .whereColumn('label_filter_jl.job_id', '=', `${Job.table}.jobID`)
-            .whereIn('label_filter_jl.label_id', labelIds);
-        });
+        // When filtering by user, only labels that user has used are returned.
+        const labelIds = await getLabelIds(tx, constraints.labels, constraints.where?.username);
+        if (labelIds.length === 0) {
+          // No job can match. Use a constant false condition so the database skips the scan
+          // entirely; otherwise it checks the label on every one of the user's jobs, which takes
+          // minutes for users with many jobs.
+          query = query.whereRaw('1 = 0');
+        } else {
+          // Correlated EXISTS so that the label filter is checked per candidate job
+          query = query.whereExists(function () {
+            void this.select(tx.raw('1'))
+              .from(`${JOBS_LABELS_TABLE} as label_filter_jl`)
+              .whereColumn('label_filter_jl.job_id', '=', `${Job.table}.jobID`)
+              .whereIn('label_filter_jl.label_id', labelIds);
+          });
+        }
       }
     } else {
       query = tx(Job.table)
