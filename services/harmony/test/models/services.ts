@@ -7,7 +7,8 @@ import DataOperation, { CURRENT_SCHEMA_VERSION, DataSource } from '../../app/mod
 import RequestContext from '../../app/models/request-context';
 import { buildService, chooseServiceConfig, UnsupportedOperation } from '../../app/models/services';
 import {
-  getMaxSynchronousGranules, ServiceStep, stepMustWaitForPriorStepCompletion, stepRequired,
+  getMaxSynchronousGranules, ServiceConfig, ServiceStep, stepMustWaitForPriorStepCompletion,
+  stepRequired,
 } from '../../app/models/services/base-service';
 import TurboService from '../../app/models/services/turbo-service';
 import env from '../../app/util/env';
@@ -314,6 +315,141 @@ describe('stepRequired', function () {
       it('does not include the step', function () {
         expect(stepRequired(step, operation)).to.be.false;
       });
+    });
+  });
+});
+
+describe('services.chooseServiceConfig with format requirements', function () {
+  const zarr = 'application/x-zarr';
+  const netcdf = 'application/netcdf';
+  const zarrService = {
+    name: 'zarr-only-when-requested-service',
+    type: { name: 'turbo' },
+    collections: [{ id: defaultCollection }],
+    capabilities: {
+      output_formats: [netcdf, zarr],
+      subsetting: { variable: true },
+    },
+    requirements: [{ format: [zarr] }],
+  };
+  const netcdfService = {
+    name: 'netcdf-service',
+    type: { name: 'turbo' },
+    collections: [{ id: defaultCollection }],
+    capabilities: {
+      output_formats: [netcdf],
+      subsetting: { variable: true },
+    },
+  };
+
+  /**
+   * Returns a request context for the default collection
+   * @param requestedMimeTypes - the mime-types from the accept header, if any
+   * @returns the request context
+   */
+  function buildContext(requestedMimeTypes?: string[]): RequestContext {
+    const context = new RequestContext('format-requirements');
+    context.collectionIds = [defaultCollection];
+    context.requestedMimeTypes = requestedMimeTypes;
+    context.requestedVariables = ['var1'];
+    return context;
+  }
+
+  beforeEach(function () {
+    this.operation = new DataOperation();
+    this.operation.addSource(defaultCollection, 'harmony_example', '1');
+    this.config = [zarrService, netcdfService];
+  });
+
+  describe('when the user does not request a format', function () {
+    it('does not match the service with the format requirement', function () {
+      const serviceConfig = chooseServiceConfig(this.operation, buildContext(), this.config);
+      expect(serviceConfig.name).to.equal('netcdf-service');
+    });
+
+    describe('and no other service can fulfill the request', function () {
+      it('throws an exception explaining the format requirement', function () {
+        expect(() => chooseServiceConfig(this.operation, buildContext(), [zarrService]))
+          .to.throw(UnsupportedOperation, `The following services may have matched if additional operations were requested: zarr-only-when-requested-service requires reformatting to ${zarr}.`);
+      });
+    });
+  });
+
+  describe('when the user requests the required format with the format parameter', function () {
+    it('matches the service with the format requirement', function () {
+      this.operation.outputFormat = zarr;
+      const serviceConfig = chooseServiceConfig(this.operation, buildContext(), this.config);
+      expect(serviceConfig.name).to.equal('zarr-only-when-requested-service');
+    });
+  });
+
+  describe('when the user requests a different format the service supports', function () {
+    it('does not match the service with the format requirement', function () {
+      this.operation.outputFormat = netcdf;
+      const serviceConfig = chooseServiceConfig(this.operation, buildContext(), this.config);
+      expect(serviceConfig.name).to.equal('netcdf-service');
+    });
+
+    describe('and no other service can fulfill the request', function () {
+      it('throws an exception', function () {
+        this.operation.outputFormat = netcdf;
+        expect(() => chooseServiceConfig(this.operation, buildContext(), [zarrService]))
+          .to.throw(UnsupportedOperation, `zarr-only-when-requested-service requires reformatting to ${zarr}`);
+      });
+    });
+  });
+
+  describe('when the user requests the required format with the accept header', function () {
+    it('matches the service with the format requirement and uses the required format', function () {
+      const serviceConfig = chooseServiceConfig(this.operation, buildContext([zarr]), this.config);
+      expect(serviceConfig.name).to.equal('zarr-only-when-requested-service');
+      expect(this.operation.outputFormat).to.equal(zarr);
+    });
+  });
+
+  describe('when the accept header only contains wildcards', function () {
+    for (const mimeType of ['*/*', 'application/*']) {
+      it(`does not treat ${mimeType} as requesting the required format`, function () {
+        const serviceConfig = chooseServiceConfig(this.operation, buildContext([mimeType]), this.config);
+        expect(serviceConfig.name).to.equal('netcdf-service');
+        expect(this.operation.outputFormat).to.equal(netcdf);
+      });
+    }
+  });
+
+  describe('when the accept header prefers a different format over the required format', function () {
+    it('uses the other service for the preferred format', function () {
+      const serviceConfig = chooseServiceConfig(this.operation, buildContext([netcdf, zarr]), this.config);
+      expect(serviceConfig.name).to.equal('netcdf-service');
+      expect(this.operation.outputFormat).to.equal(netcdf);
+    });
+
+    describe('and only the service with the format requirement is available', function () {
+      it('matches the service using the required format rather than the preferred one', function () {
+        const serviceConfig = chooseServiceConfig(this.operation, buildContext([netcdf, zarr]), [zarrService]);
+        expect(serviceConfig.name).to.equal('zarr-only-when-requested-service');
+        expect(this.operation.outputFormat).to.equal(zarr);
+      });
+    });
+  });
+
+  describe('when the service has both exists and format requirements', function () {
+    const service: ServiceConfig<unknown> = {
+      ...zarrService,
+      requirements: [{ exists: ['temporalSubset'] }, { format: [zarr] }],
+    };
+
+    it('does not match when only the format requirement is met', function () {
+      this.operation.outputFormat = zarr;
+      expect(() => chooseServiceConfig(this.operation, buildContext(), [service]))
+        .to.throw(UnsupportedOperation, 'zarr-only-when-requested-service requires temporalSubset');
+    });
+
+    it('matches when both requirements are met', function () {
+      this.operation.outputFormat = zarr;
+      this.operation.temporal = ['2022-01-05T01:00:00Z', '2023-01-05T01:00:00Z'];
+      const serviceConfig = chooseServiceConfig(this.operation, buildContext(), [service]);
+      expect(serviceConfig.name).to.equal('zarr-only-when-requested-service');
     });
   });
 });

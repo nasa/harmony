@@ -209,18 +209,29 @@ function validateServiceConfigSteps(config: ServiceConfig<unknown>): void {
 function validateServiceConfigRequirementsField(config: ServiceConfig<unknown>): void {
   const requirements = config.requirements || [];
   for (const requirement of requirements) {
-    // HARMONY-2350 will add support for format requirements, but for now we only support exists requirements.
-    const validKeys = ['exists'];
+    const validKeys = ['exists', 'format'];
     for (const key of Object.keys(requirement)) {
       if (!validKeys.includes(key)) {
         throw new TypeError(`Service ${config.name} has invalid requirement key '${key}'. Valid keys are: ${validKeys.join(', ')}`);
       }
+    }
 
-      if (requirement.exists) {
-        for (const op of requirement.exists) {
-          if (!(op in conditionToOperationField)) {
-            throw new TypeError(`Service ${config.name} has invalid exists requirement '${op}'.`);
-          }
+    if (requirement.exists) {
+      for (const op of requirement.exists) {
+        if (!(op in conditionToOperationField)) {
+          throw new TypeError(`Service ${config.name} has invalid exists requirement '${op}'.`);
+        }
+      }
+    }
+
+    if (requirement.format) {
+      if (!Array.isArray(requirement.format) || requirement.format.length === 0) {
+        throw new TypeError(`Service ${config.name} has a format requirement that is not a non-empty list of formats.`);
+      }
+      const outputFormats = config.capabilities?.output_formats ?? [];
+      for (const fmt of requirement.format) {
+        if (!outputFormats.includes(fmt)) {
+          throw new TypeError(`Service ${config.name} has format requirement '${fmt}' which is not included in capabilities.`);
         }
       }
     }
@@ -346,6 +357,37 @@ function isCollectionMatch(
 }
 
 /**
+ * Returns the output formats a service can be matched to. This is the service's
+ * capabilities.output_formats restricted to the formats allowed by any format requirements,
+ * since a service with a format requirement may only be invoked for one of those formats.
+ * @param config - The service configuration
+ * @returns The output formats the service can be matched to
+ */
+function getMatchableOutputFormats(config: ServiceConfig<unknown>): string[] {
+  const outputFormats: string[] = getIn(config, 'capabilities.output_formats', []);
+  const formatRequirements = (config.requirements ?? []).filter((r) => r.format);
+  return outputFormats.filter((f) => formatRequirements.every((r) => r.format.includes(f)));
+}
+
+/**
+ * Returns the output formats the user specifically requested, either via the format
+ * parameter or the accept header. Wildcard mime-types such as * / * or image/* are not
+ * considered a request for a specific format.
+ * @param operation - The operation to perform.
+ * @param context - Additional context that's not part of the operation, but influences the
+ *     choice regarding the service to use
+ * @returns The specifically requested output formats
+ */
+function getSpecificallyRequestedFormats(
+  operation: DataOperation, context: RequestContext,
+): string[] {
+  if (operation.outputFormat) {
+    return [operation.outputFormat];
+  }
+  return (context.requestedMimeTypes ?? []).filter((m) => !m.includes('*'));
+}
+
+/**
  * Returns the services that can be used based on the requested format
  * @param format - Additional context that's not part of the operation, but influences the
  *    choice regarding the service to use
@@ -358,7 +400,7 @@ function selectServicesForFormat(
   format: string, configs: ServiceConfig<unknown>[],
 ): ServiceConfig<unknown>[] {
   return configs.filter((config) => {
-    const supportedFormats = getIn(config, 'capabilities.output_formats', []);
+    const supportedFormats = getMatchableOutputFormats(config);
     return supportedFormats.find((f) => isMimeTypeAccepted(f, format));
   });
 }
@@ -383,7 +425,7 @@ function selectFormat(
       // to match a wildcard mime-type like */* or image/* to a format to request on the
       // backend service.
       if (services && services.length > 0) {
-        const supportedFormats = getIn(services[0], 'capabilities.output_formats', []);
+        const supportedFormats = getMatchableOutputFormats(services[0]);
         outputFormat = supportedFormats.find((f) => isMimeTypeAccepted(f, mimeType));
       }
       if (outputFormat) break;
@@ -604,6 +646,7 @@ function hasAllRequiredOperations(
 ): ServiceConfig<unknown>[] {
   return configs.filter((config) =>
     (config.requirements ?? []).every((requirement) => {
+      let reason: string;
       if (requirement.exists) {
         const matched = requirement.exists.some(
           (condition) => {
@@ -616,14 +659,25 @@ function hasAllRequiredOperations(
           },
         );
         if (!matched) {
-          const reason = `requires ${listToText(requirement.exists, Conjunction.OR)}`;
-          logger.silly(`Service ${config.name} eliminated because ${reason}`);
-          context.eliminatedServices.push({
-            service: config.name,
-            reason,
-          });
+          reason = `requires ${listToText(requirement.exists, Conjunction.OR)}`;
         }
-        return matched;
+      }
+
+      if (!reason && requirement.format) {
+        const requestedFormats = getSpecificallyRequestedFormats(operation, context);
+        const matched = requestedFormats.some((f) => requirement.format.includes(f));
+        if (!matched) {
+          reason = `requires reformatting to ${listToText(requirement.format, Conjunction.OR)}`;
+        }
+      }
+
+      if (reason) {
+        logger.silly(`Service ${config.name} eliminated because ${reason}`);
+        context.eliminatedServices.push({
+          service: config.name,
+          reason,
+        });
+        return false;
       }
 
       // Empty requirement types are treated as satisfied.

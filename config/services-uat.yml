@@ -995,6 +995,8 @@ https://cmr.uat.earthdata.nasa.gov:
         - image/png
         - image/gif
       reprojection: true
+    requirements:
+      - format: ['image/png']
     steps:
       - image: !Env ${QUERY_CMR_IMAGE}
         is_sequential: true
