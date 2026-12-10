@@ -59,9 +59,13 @@ function updateCollectionsConfig(config: ServiceConfig<unknown>): void {
  * Loads the services configuration from the given file.
  * @param cmrEndpoint - The CMR endpoint url
  * @param fileName - The path to the services configuration file
+ * @param includeDisabled - Whether to include services whose enabled flag is not true, e.g. to
+ *   validate every service in the file (default: false)
  * @returns the parsed services configuration
  */
-export function loadServiceConfigsFromFile(cmrEndpoint: string, fileName: string): ServiceConfig<unknown>[] {
+export function loadServiceConfigsFromFile(
+  cmrEndpoint: string, fileName: string, includeDisabled = false,
+): ServiceConfig<unknown>[] {
   // Setup a type, !Env, that when placed in front of a string resolves substrings like
   // "${some_env_var}" to the corresponding environment variable
   const EnvType = new yaml.Type('!Env', {
@@ -79,7 +83,8 @@ export function loadServiceConfigsFromFile(cmrEndpoint: string, fileName: string
   // A service with no enabled flag is enabled. Otherwise it must be exactly true so that a value
   // like `!Env ${EXAMPLE_SERVICES}` matches the exact 'true' checks used elsewhere (e.g. server.ts)
   const configs = envConfigs[cmrEndpoint]
-    .filter((config) => config.enabled === undefined || config.enabled === true || config.enabled === 'true');
+    .filter((config) => includeDisabled
+      || config.enabled === undefined || config.enabled === true || config.enabled === 'true');
   configs.forEach(sc => updateCollectionsConfig(sc));
   return configs;
 }
@@ -87,13 +92,15 @@ export function loadServiceConfigsFromFile(cmrEndpoint: string, fileName: string
 /**
  * Loads the services configuration file.
  * @param cmrEndpoint - The CMR endpoint url
+ * @param includeDisabled - Whether to include services whose enabled flag is not true
+ *   (default: false)
  * @returns the parsed services configuration
  */
-export function loadServiceConfigs(cmrEndpoint: string): ServiceConfig<unknown>[] {
+export function loadServiceConfigs(cmrEndpoint: string, includeDisabled = false): ServiceConfig<unknown>[] {
   if (cmrEndpoint.match(/.*uat.*/)) {
-    return loadServiceConfigsFromFile(cmrEndpoint, '../../../../../config/services-uat.yml');
+    return loadServiceConfigsFromFile(cmrEndpoint, '../../../../../config/services-uat.yml', includeDisabled);
   }
-  return loadServiceConfigsFromFile(cmrEndpoint, '../../../../../config/services-prod.yml');
+  return loadServiceConfigsFromFile(cmrEndpoint, '../../../../../config/services-prod.yml', includeDisabled);
 }
 
 /**

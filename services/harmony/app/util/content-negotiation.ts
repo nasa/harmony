@@ -1,5 +1,6 @@
 const defaultQuality = 1.0;
-const qualityValueRegex = /^q=(.*)$/;
+// Parameter names are case insensitive, so Q=0.5 is the same as q=0.5
+const qualityValueRegex = /^q=(.*)$/i;
 
 /**
  * Returns an array of mime-type objects in descending order of quality value
