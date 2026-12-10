@@ -247,6 +247,57 @@ describe('services.yml exists requirement validation', function () {
   });
 });
 
+describe('services.yml format requirement validation', function () {
+  /**
+   * Returns a test service config with the given format requirements
+   * @param format - the value of the format requirement
+   * @returns the service config
+   */
+  function configWithFormatRequirement(format: any): any {
+    const configs = loadServiceConfigsFromFile(cmrEndpoints.prod, testServicesYmlFile);
+    const config = configs[0];
+    config.capabilities.output_formats = ['application/netcdf', 'image/tiff', 'application/x-zarr'];
+    config.requirements = [{ format }];
+    return config;
+  }
+
+  it('accepts a format requirement for formats in the service capabilities', function () {
+    const config = configWithFormatRequirement(['image/tiff', 'application/x-zarr']);
+    expect(() => validateServiceConfig(config)).to.not.throw();
+  });
+
+  it('accepts a format requirement combined with an exists requirement', function () {
+    const config = configWithFormatRequirement(['image/tiff']);
+    config.requirements.push({ exists: ['variableSubset'] });
+    expect(() => validateServiceConfig(config)).to.not.throw();
+  });
+
+  it('rejects a format requirement for a format not in the service capabilities', function () {
+    const config = configWithFormatRequirement(['image/tiff', 'image/png']);
+    expect(() => validateServiceConfig(config))
+      .to.throw("has format requirement 'image/png' which is not included in capabilities");
+  });
+
+  it('rejects an empty format requirement', function () {
+    const config = configWithFormatRequirement([]);
+    expect(() => validateServiceConfig(config))
+      .to.throw('format requirement that is not a non-empty list of formats');
+  });
+
+  it('rejects a format requirement that is not a list', function () {
+    const config = configWithFormatRequirement('image/tiff');
+    expect(() => validateServiceConfig(config))
+      .to.throw('format requirement that is not a non-empty list of formats');
+  });
+
+  it('rejects an unknown requirement key', function () {
+    const config = configWithFormatRequirement(['image/tiff']);
+    config.requirements = [{ formats: ['image/tiff'] }];
+    expect(() => validateServiceConfig(config))
+      .to.throw("invalid requirement key 'formats'. Valid keys are: exists, format");
+  });
+});
+
 describe('Services.yml validation', function () {
 
   describe('harmony getServiceConfigs returned service configuaration is valid', function () {

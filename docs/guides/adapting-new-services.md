@@ -151,6 +151,7 @@ The structure of an entry in the [services-uat.yml](../../config/services-uat.ym
     - exists: ['variableSubset']
     - exists: ['temporalSubset']
     - exists: ['spatialSubset']
+    - format: ['application/x-zarr'] # Only invoke the service if the user requested one of these output formats
   steps:
       - image: !Env ${QUERY_CMR_IMAGE} # The image to use for the first step in the chain
         is_sequential: true       # Required for query-cmr
@@ -170,8 +171,9 @@ Services may include an optional `requirements` list that controls when the serv
 
 - The `requirements` value is a YAML list of requirement objects. Top-level list entries are combined with logical AND (every entry must be satisfied).
 - A requirement object of the form `exists: [op1, op2, ...]` is satisfied if any one of the listed operations is present in the request (logical OR within that list).
+- A requirement object of the form `format: [mimeType1, mimeType2, ...]` is satisfied if the user specifically requested one of the listed output formats, either with the `format` query parameter or with a non-wildcard mime-type in the `Accept` header (logical OR within that list). Wildcard mime-types such as `*/*` or `image/*` do not count as requesting a specific format. Every listed format must also appear in the service's `capabilities.output_formats`.
 
-- Currently the only supported requirements key is `exists`.
+- The supported requirements keys are `exists` and `format`.
 
 For example, the following `requirements` block:
 
@@ -184,6 +186,19 @@ requirements:
 ```
 
 means the service will only be invoked when the request includes at least one of `timeAverage` or `areaAverage`, and also includes `variableSubset`, `temporalSubset`, and `spatialSubset`.
+
+By default a service whose `capabilities.output_formats` lists several formats can be chosen for a request that does not ask for any particular format, or that asks for any one of those formats. Use a `format` requirement when a service chain should only be invoked when the user explicitly asks for a specific format. For example, a chain whose capabilities include both `application/netcdf` and `application/x-zarr`, but which should only be used to produce Zarr output:
+
+```yaml
+capabilities:
+  output_formats:
+    - application/netcdf
+    - application/x-zarr
+requirements:
+  - format: ['application/x-zarr']
+```
+
+will not be matched for requests that do not specify an output format or that request `application/netcdf`, and when it is matched the output format will always be one of the formats listed in the requirement.
 
 ### steps
 
