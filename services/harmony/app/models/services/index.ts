@@ -216,6 +216,49 @@ function getMatchableOutputFormats(config: ServiceConfig<unknown>): string[] {
 }
 
 /**
+ * Returns a message for each inconsistency between a service's format requirements and its
+ * output formats. A service with format requirements can only be matched to output formats
+ * listed in all of them, so every advertised output format must be reachable. Otherwise anything
+ * reading capabilities.output_formats (e.g. the capabilities endpoint) would list formats the
+ * service can never produce.
+ * @param config - The service configuration to check
+ * @returns a list of messages, empty if the configuration is consistent
+ */
+export function getFormatRequirementMismatches(config: ServiceConfig<unknown>): string[] {
+  const formatRequirements = (config.requirements ?? []).filter((r) => Array.isArray(r.format));
+  if (formatRequirements.length === 0) {
+    return [];
+  }
+
+  const messages = [];
+  const outputFormats: string[] = config.capabilities?.output_formats ?? [];
+  const requiredFormats = _.uniq(formatRequirements.flatMap((r) => r.format));
+  for (const fmt of requiredFormats) {
+    if (!outputFormats.includes(fmt)) {
+      messages.push(`Format requirement '${fmt}' is not included in capabilities.output_formats.`);
+    }
+  }
+
+  // This also catches format requirements with no format in common
+  const matchableFormats = getMatchableOutputFormats(config);
+  for (const fmt of outputFormats) {
+    if (!matchableFormats.includes(fmt)) {
+      messages.push(`Output format '${fmt}' is listed in capabilities.output_formats, but the format requirements mean the service can never produce it.`);
+    }
+  }
+
+  // A step conditional that only lists unreachable formats (including '' for no format
+  // requested) would never be met
+  for (const step of config.steps ?? []) {
+    const conditionalFormats = step.conditional?.format;
+    if (conditionalFormats && !conditionalFormats.some((f) => matchableFormats.includes(f))) {
+      messages.push(`Step with image ${step.image} has a format conditional that can never be met because of the format requirements.`);
+    }
+  }
+  return messages;
+}
+
+/**
  * Throws an error if the steps configuration is invalid. Logs a warning if configuration will be ignored.
  * @param config - The service configuration to validate
  */
@@ -242,35 +285,13 @@ function validateServiceConfigRequirementsField(config: ServiceConfig<unknown>):
       if (!Array.isArray(requirement.format) || requirement.format.length === 0) {
         throw new TypeError(`Service ${config.name} has a format requirement that is not a non-empty list of formats.`);
       }
-      const outputFormats = config.capabilities?.output_formats ?? [];
-      for (const fmt of requirement.format) {
-        if (!outputFormats.includes(fmt)) {
-          throw new TypeError(`Service ${config.name} has format requirement '${fmt}' which is not included in capabilities.`);
-        }
-      }
     }
   }
 
-  // A service with format requirements can only be matched to formats listed in all of them.
-  // Every advertised output format must be reachable, otherwise anything reading
-  // capabilities.output_formats (e.g. the capabilities endpoint) would list formats the service
-  // can never produce. This also rejects format requirements with no format in common.
-  if (requirements.some((r) => r.format)) {
-    const matchableFormats = getMatchableOutputFormats(config);
-    for (const fmt of config.capabilities?.output_formats ?? []) {
-      if (!matchableFormats.includes(fmt)) {
-        throw new TypeError(`Service ${config.name} lists output format '${fmt}' in capabilities, but its format requirements mean it can never produce it.`);
-      }
-    }
-
-    // A step conditional that only lists unreachable formats (including '' for no format
-    // requested) would never be met
-    for (const step of config.steps ?? []) {
-      const conditionalFormats = step.conditional?.format;
-      if (conditionalFormats && !conditionalFormats.some((f) => matchableFormats.includes(f))) {
-        throw new TypeError(`Service ${config.name} step with image ${step.image} has a format conditional that can never be met because of the service's format requirements.`);
-      }
-    }
+  // Inconsistencies between format requirements and output formats don't stop harmony from
+  // starting. They are reported as errors by the compare-services script run on pull requests.
+  for (const message of getFormatRequirementMismatches(config)) {
+    logger.warn(`Service ${config.name}: ${message}`);
   }
 }
 
@@ -702,7 +723,10 @@ function hasAllRequiredOperations(
 
       if (!reason && requirement.format) {
         const requestedFormats = getSpecificallyRequestedFormats(operation, context);
-        const matched = requestedFormats.some((f) => requirement.format.includes(f));
+        // Matchable formats are limited to output formats listed in every format requirement, so
+        // a misconfigured service (e.g. requirements with no format in common) is never matched
+        const matchableFormats = getMatchableOutputFormats(config);
+        const matched = requestedFormats.some((f) => matchableFormats.includes(f));
         if (!matched) {
           reason = `requires reformatting to ${listToText(requirement.format, Conjunction.OR)}`;
         }

@@ -1,11 +1,87 @@
 import { expect } from 'chai';
 import { describe, it } from 'mocha';
 
-import { allValidations } from '../../../scripts/service-comparison';
+import { allConfigValidations, allValidations } from '../../../scripts/service-comparison';
 import { ServiceConfig } from '../app/models/services/base-service';
 
 
 describe('service-comparison.ts', function () {
+  describe('validateFormatRequirements', function () {
+    const validateFormatRequirementsFn = allConfigValidations[0];
+    const tiff = 'image/tiff';
+    const zarr = 'application/x-zarr';
+
+    /**
+     * Returns a service config with the given output formats, requirements and step conditional
+     * @param outputFormats - the output formats in the service capabilities
+     * @param requirements - the service requirements
+     * @param conditionalFormat - the format conditional for the second step, if any
+     * @returns the service config
+     */
+    function buildConfig(
+      outputFormats: string[],
+      requirements: ServiceConfig<unknown>['requirements'],
+      conditionalFormat?: string[],
+    ): ServiceConfig<unknown> {
+      return {
+        name: 'format-service',
+        capabilities: { output_formats: outputFormats },
+        requirements,
+        steps: [
+          { image: 'query-cmr' },
+          { image: 'reformatter', ...(conditionalFormat && { conditional: { format: conditionalFormat } }) },
+        ],
+      };
+    }
+
+    it('returns no errors when the service has no format requirement', function () {
+      expect(validateFormatRequirementsFn(buildConfig([tiff, zarr], [], ['']))).to.eql([]);
+    });
+
+    it('returns no errors when the format requirement lists all of the output formats', function () {
+      expect(validateFormatRequirementsFn(buildConfig([tiff, zarr], [{ format: [zarr, tiff] }]))).to.eql([]);
+    });
+
+    it('returns no errors when multiple format requirements each list all of the output formats', function () {
+      const config = buildConfig([tiff, zarr], [{ format: [tiff, zarr] }, { format: [zarr, tiff] }]);
+      expect(validateFormatRequirementsFn(config)).to.eql([]);
+    });
+
+    it('returns no errors for a step format conditional with a reachable format', function () {
+      const config = buildConfig([tiff, zarr], [{ format: [tiff, zarr] }], [tiff, '']);
+      expect(validateFormatRequirementsFn(config)).to.eql([]);
+    });
+
+    it('returns an error for a format requirement not in the output formats', function () {
+      const config = buildConfig([tiff], [{ format: [tiff, 'image/png'] }]);
+      expect(validateFormatRequirementsFn(config)).to.eql([
+        "Format requirement 'image/png' is not included in capabilities.output_formats.",
+      ]);
+    });
+
+    it('returns an error for an output format the format requirement makes unreachable', function () {
+      const config = buildConfig([tiff, zarr], [{ format: [tiff] }]);
+      expect(validateFormatRequirementsFn(config)).to.eql([
+        `Output format '${zarr}' is listed in capabilities.output_formats, but the format requirements mean the service can never produce it.`,
+      ]);
+    });
+
+    it('returns errors for format requirements with no format in common', function () {
+      const config = buildConfig([tiff, zarr], [{ format: [tiff] }, { format: [zarr] }]);
+      expect(validateFormatRequirementsFn(config)).to.eql([
+        `Output format '${tiff}' is listed in capabilities.output_formats, but the format requirements mean the service can never produce it.`,
+        `Output format '${zarr}' is listed in capabilities.output_formats, but the format requirements mean the service can never produce it.`,
+      ]);
+    });
+
+    it('returns an error for a step format conditional that can never be met', function () {
+      const config = buildConfig([tiff, zarr], [{ format: [tiff, zarr] }], ['']);
+      expect(validateFormatRequirementsFn(config)).to.eql([
+        'Step with image reformatter has a format conditional that can never be met because of the format requirements.',
+      ]);
+    });
+  });
+
   describe('validateConcatenation', async function () {
     const validateConcatenationFn = allValidations[3];
     describe('when concatenate by default is true for the Harmony config and false for the UMM-S record', async function () {
