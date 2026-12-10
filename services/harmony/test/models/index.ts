@@ -499,4 +499,19 @@ describe('loadServiceConfigsFromFile enabled flag', function () {
       expect(loadServiceNames(value)).to.not.include('enabled-from-env');
     });
   }
+
+  it('loads every service, including disabled ones, when includeDisabled is true', function () {
+    const original = process.env.TEST_SERVICE_ENABLED_FLAG;
+    process.env.TEST_SERVICE_ENABLED_FLAG = 'false';
+    try {
+      expect(loadServiceConfigsFromFile(cmrEndpoints.prod, enabledFlagsYmlFile, true).map((c) => c.name))
+        .to.eql(['no-enabled-flag', 'enabled-true', 'enabled-false', 'enabled-from-env']);
+    } finally {
+      if (original === undefined) {
+        delete process.env.TEST_SERVICE_ENABLED_FLAG;
+      } else {
+        process.env.TEST_SERVICE_ENABLED_FLAG = original;
+      }
+    }
+  });
 });

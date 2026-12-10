@@ -181,15 +181,15 @@ async function runComparisons(environments = allEnvironments): Promise<void> {
     console.log(`*** Running service comparison for ${environment}`);
     cmrApiConfig.useToken = false;
     cmrApiConfig.baseURL = environment;
-    const allHarmonyServiceConfigs = loadServiceConfigs(environment);
-    for (const harmonyConfig of allHarmonyServiceConfigs) {
+    // Include disabled services so their configuration is checked before they are enabled
+    for (const harmonyConfig of loadServiceConfigs(environment, true)) {
       const configMessages = allConfigValidations.flatMap((validationFn) => validationFn(harmonyConfig));
       if (configMessages.length > 0) {
         exitCode = 1;
         console.log(`ERROR: Configuration errors for ${harmonyConfig.name}:\n    - ${configMessages.join('\n    - ')}`);
       }
     }
-    const harmonyServiceConfigs = allHarmonyServiceConfigs
+    const harmonyServiceConfigs = loadServiceConfigs(environment)
       .filter((config) => config.umm_s); // Ignore any service definitions that do not point to a UMM-S record
     const ummConceptIds = harmonyServiceConfigs.map((config) => config.umm_s);
     const ummRecords = await getServicesByIds({ id: 'harmony-service-comparison-script' }, ummConceptIds, null);
