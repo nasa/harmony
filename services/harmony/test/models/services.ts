@@ -327,7 +327,7 @@ describe('services.chooseServiceConfig with format requirements', function () {
     type: { name: 'turbo' },
     collections: [{ id: defaultCollection }],
     capabilities: {
-      output_formats: [netcdf, zarr],
+      output_formats: [zarr],
       subsetting: { variable: true },
     },
     requirements: [{ format: [zarr] }],
@@ -370,7 +370,7 @@ describe('services.chooseServiceConfig with format requirements', function () {
     describe('and no other service can fulfill the request', function () {
       it('throws an exception explaining the format requirement', function () {
         expect(() => chooseServiceConfig(this.operation, buildContext(), [zarrService]))
-          .to.throw(UnsupportedOperation, `The following services may have matched if additional operations were requested: zarr-only-when-requested-service requires reformatting to ${zarr}.`);
+          .to.throw(UnsupportedOperation, `the requested combination of operations: variable subsetting on ${defaultCollection} is unsupported. The following services may have matched if additional operations were requested: zarr-only-when-requested-service requires reformatting to ${zarr}.`);
       });
     });
   });
@@ -383,7 +383,7 @@ describe('services.chooseServiceConfig with format requirements', function () {
     });
   });
 
-  describe('when the user requests a different format the service supports', function () {
+  describe('when the user requests a format other than the required format', function () {
     it('does not match the service with the format requirement', function () {
       this.operation.outputFormat = netcdf;
       const serviceConfig = chooseServiceConfig(this.operation, buildContext(), this.config);
@@ -391,10 +391,18 @@ describe('services.chooseServiceConfig with format requirements', function () {
     });
 
     describe('and no other service can fulfill the request', function () {
-      it('throws an exception', function () {
+      it('throws an exception that includes the requested format', function () {
         this.operation.outputFormat = netcdf;
         expect(() => chooseServiceConfig(this.operation, buildContext(), [zarrService]))
-          .to.throw(UnsupportedOperation, `zarr-only-when-requested-service requires reformatting to ${zarr}`);
+          .to.throw(UnsupportedOperation, `the requested combination of operations: variable subsetting and reformatting to ${netcdf} on ${defaultCollection} is unsupported. The following services may have matched if additional operations were requested: zarr-only-when-requested-service requires reformatting to ${zarr}.`);
+      });
+
+      it('describes the error in terms of the format when no other operations are requested', function () {
+        this.operation.outputFormat = netcdf;
+        const context = buildContext();
+        context.requestedVariables = [];
+        expect(() => chooseServiceConfig(this.operation, context, [zarrService]))
+          .to.throw(UnsupportedOperation, `the requested output format ${netcdf} is not supported for ${defaultCollection}. The following services may have matched if additional operations were requested: zarr-only-when-requested-service requires reformatting to ${zarr}.`);
       });
     });
   });
@@ -622,7 +630,7 @@ describe('services.chooseServiceConfig and services.buildService', function () {
 
       it('throws an exception', function () {
         expect(() => chooseServiceConfig(this.operation, defaultContext, this.config))
-          .to.throw(UnsupportedOperation, 'the requested combination of operations: reformatting to image/gif on C123-TEST is unsupported');
+          .to.throw(UnsupportedOperation, 'the requested output format image/gif is not supported for C123-TEST');
       });
     });
 

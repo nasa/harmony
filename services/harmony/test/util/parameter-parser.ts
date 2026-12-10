@@ -286,6 +286,12 @@ describe('handleFormat', function () {
         expect(req.context.requestedMimeTypes).to.not.include('');
       });
 
+      it('lowercases the mime types', function () {
+        req.headers.accept = 'image/PNG, Text/CSV';
+        handleFormat(operation, null, req);
+        expect(req.context.requestedMimeTypes).to.deep.equal(['image/png', 'text/csv']);
+      });
+
       it('filters out mime types with a quality value of zero', function () {
         req.headers.accept = 'image/png;q=0, image/tiff;q=0.5, text/csv';
         handleFormat(operation, null, req);

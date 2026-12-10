@@ -251,10 +251,26 @@ function validateServiceConfigRequirementsField(config: ServiceConfig<unknown>):
     }
   }
 
-  // Format requirements are combined with AND, so they must share at least one format or the
-  // service could never be matched to an output format
-  if (requirements.some((r) => r.format) && getMatchableOutputFormats(config).length === 0) {
-    throw new TypeError(`Service ${config.name} has format requirements with no format in common.`);
+  // A service with format requirements can only be matched to formats listed in all of them.
+  // Every advertised output format must be reachable, otherwise anything reading
+  // capabilities.output_formats (e.g. the capabilities endpoint) would list formats the service
+  // can never produce. This also rejects format requirements with no format in common.
+  if (requirements.some((r) => r.format)) {
+    const matchableFormats = getMatchableOutputFormats(config);
+    for (const fmt of config.capabilities?.output_formats ?? []) {
+      if (!matchableFormats.includes(fmt)) {
+        throw new TypeError(`Service ${config.name} lists output format '${fmt}' in capabilities, but its format requirements mean it can never produce it.`);
+      }
+    }
+
+    // A step conditional that only lists unreachable formats (including '' for no format
+    // requested) would never be met
+    for (const step of config.steps ?? []) {
+      const conditionalFormats = step.conditional?.format;
+      if (conditionalFormats && !conditionalFormats.some((f) => matchableFormats.includes(f))) {
+        throw new TypeError(`Service ${config.name} step with image ${step.image} has a format conditional that can never be met because of the service's format requirements.`);
+      }
+    }
   }
 }
 
@@ -461,6 +477,20 @@ function requiresReformatting(operation: DataOperation, context: RequestContext)
   }
 
   return false;
+}
+
+/**
+ * Returns the output formats the user requested if the operation requires reformatting
+ * @param operation - The operation to perform.
+ * @param context - Additional context that's not part of the operation, but influences the
+ *     choice regarding the service to use
+ * @returns the requested output formats, or an empty list if reformatting is not required
+ */
+function getRequestedFormats(operation: DataOperation, context: RequestContext): string[] {
+  if (!requiresReformatting(operation, context)) {
+    return [];
+  }
+  return operation.outputFormat ? [operation.outputFormat] : context.requestedMimeTypes;
 }
 
 /**
@@ -700,13 +730,32 @@ export class UnsupportedOperation extends HttpError {
 
   requestedOperations: string[];
 
-  constructor(operation: DataOperation, context: RequestContext, requestedOperations: string[]) {
-    const collections = context.collectionIds;
+  /**
+   * @param operation - The operation to perform
+   * @param context - Additional context that's not part of the operation
+   * @param requestedOperations - Operations other than reformatting that were considered
+   * @param requestedFormats - The output formats the user requested, if reformatting is required
+   */
+  constructor(
+    operation: DataOperation,
+    context: RequestContext,
+    requestedOperations: string[],
+    requestedFormats: string[] = [],
+  ) {
+    const collections = listToText(context.collectionIds);
+    const operations = [...requestedOperations];
+    if (requestedFormats.length > 0) {
+      operations.push(`reformatting to ${listToText(requestedFormats, Conjunction.OR)}`);
+    }
 
-    let message = `no operations can be performed on ${listToText(collections)}`;
+    let message = `no operations can be performed on ${collections}`;
     if (requestedOperations.length > 0) {
-      message = `the requested combination of operations: ${listToText(requestedOperations)}`
-        + ` on ${listToText(collections)} is unsupported`;
+      message = `the requested combination of operations: ${listToText(operations)}`
+        + ` on ${collections} is unsupported`;
+    } else if (requestedFormats.length > 0) {
+      // Only a format was requested, so don't describe it as a combination of operations
+      message = `the requested output format ${listToText(requestedFormats, Conjunction.OR)}`
+        + ` is not supported for ${collections}`;
     }
     if (context.eliminatedServices?.length > 0) {
       message += '. The following services may have matched if additional operations were requested: '
@@ -715,7 +764,7 @@ export class UnsupportedOperation extends HttpError {
     super(422, message);
     this.operation = operation;
     this.context = context;
-    this.requestedOperations = requestedOperations;
+    this.requestedOperations = operations;
   }
 }
 
@@ -816,9 +865,8 @@ function filterOutputFormatMatches(
   requestedOperations: string[],
 ): ServiceConfig<unknown>[] {
   let services = [];
-  if (requiresReformatting(operation, context)) {
-    const fmts = operation.outputFormat ? [operation.outputFormat] : context.requestedMimeTypes;
-    requestedOperations.push(`reformatting to ${listToText(fmts, Conjunction.OR)}`);
+  const requestedFormats = getRequestedFormats(operation, context);
+  if (requestedFormats.length > 0) {
     const outputFormat = selectFormat(operation, context, configs);
     if (outputFormat) {
       services = selectServicesForFormat(outputFormat, configs);
@@ -828,7 +876,7 @@ function filterOutputFormatMatches(
   }
 
   if (services.length === 0) {
-    throw new UnsupportedOperation(operation, context, requestedOperations);
+    throw new UnsupportedOperation(operation, context, requestedOperations, requestedFormats);
   }
   return services;
 }
@@ -1085,7 +1133,9 @@ function filterServiceRequirementMatches(
   const services = hasAllRequiredOperations(operation, context, configs);
 
   if (services.length === 0) {
-    throw new UnsupportedOperation(operation, context, requestedOperations);
+    throw new UnsupportedOperation(
+      operation, context, requestedOperations, getRequestedFormats(operation, context),
+    );
   }
   return services;
 }

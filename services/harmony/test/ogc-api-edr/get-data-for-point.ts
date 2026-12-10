@@ -709,7 +709,7 @@ describe('OGC API EDR - getEdrPosition', function () {
         const body = JSON.parse(this.res.text);
         expect(body).to.eql({
           code: 'harmony.UnsupportedOperation',
-          description: 'Error: the requested combination of operations: reformatting to text/plain on C1233800302-EEDTEST is unsupported',
+          description: 'Error: the requested output format text/plain is not supported for C1233800302-EEDTEST',
         });
       });
     });
