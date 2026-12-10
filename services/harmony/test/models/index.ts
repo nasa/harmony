@@ -290,6 +290,33 @@ describe('services.yml format requirement validation', function () {
       .to.throw('format requirement that is not a non-empty list of formats');
   });
 
+  [null, false, ''].forEach((format) => {
+    it(`rejects a format requirement of ${JSON.stringify(format)}`, function () {
+      const config = configWithFormatRequirement(format);
+      expect(() => validateServiceConfig(config))
+        .to.throw('format requirement that is not a non-empty list of formats');
+    });
+  });
+
+  it('accepts a requirement with no format key', function () {
+    const config = configWithFormatRequirement(['image/tiff']);
+    config.requirements = [{ exists: ['variableSubset'] }];
+    expect(() => validateServiceConfig(config)).to.not.throw();
+  });
+
+  it('rejects format requirements with no format in common', function () {
+    const config = configWithFormatRequirement(['image/tiff']);
+    config.requirements.push({ format: ['application/x-zarr'] });
+    expect(() => validateServiceConfig(config))
+      .to.throw('has format requirements with no format in common');
+  });
+
+  it('accepts format requirements that share a format', function () {
+    const config = configWithFormatRequirement(['image/tiff', 'application/x-zarr']);
+    config.requirements.push({ format: ['application/x-zarr', 'application/netcdf'] });
+    expect(() => validateServiceConfig(config)).to.not.throw();
+  });
+
   it('rejects an unknown requirement key', function () {
     const config = configWithFormatRequirement(['image/tiff']);
     config.requirements = [{ formats: ['image/tiff'] }];

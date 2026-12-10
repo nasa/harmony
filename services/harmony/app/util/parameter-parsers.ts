@@ -185,6 +185,8 @@ export function handleFormat(
   } else if (req.headers.accept) {
     const acceptedMimeTypes = parseAcceptHeader(req.headers.accept);
     req.context.requestedMimeTypes = acceptedMimeTypes
+      // A quality value of 0 means the mime-type is not acceptable
+      .filter((v: { qualityValue: number }) => v.qualityValue > 0)
       .map((v: { mimeType: string }) => v.mimeType)
       .filter((v) => v);
   }
