@@ -203,6 +203,19 @@ function validateServiceConfigSteps(config: ServiceConfig<unknown>): void {
 }
 
 /**
+ * Returns the output formats a service can be matched to. This is the service's
+ * capabilities.output_formats restricted to the formats allowed by any format requirements,
+ * since a service with a format requirement may only be invoked for one of those formats.
+ * @param config - The service configuration
+ * @returns The output formats the service can be matched to
+ */
+function getMatchableOutputFormats(config: ServiceConfig<unknown>): string[] {
+  const outputFormats: string[] = getIn(config, 'capabilities.output_formats', []);
+  const formatRequirements = (config.requirements ?? []).filter((r) => r.format);
+  return outputFormats.filter((f) => formatRequirements.every((r) => r.format.includes(f)));
+}
+
+/**
  * Throws an error if the steps configuration is invalid. Logs a warning if configuration will be ignored.
  * @param config - The service configuration to validate
  */
@@ -224,7 +237,8 @@ function validateServiceConfigRequirementsField(config: ServiceConfig<unknown>):
       }
     }
 
-    if (requirement.format) {
+    // Check for the key rather than a truthy value so that e.g. `format:` with no value is rejected
+    if (requirement.format !== undefined) {
       if (!Array.isArray(requirement.format) || requirement.format.length === 0) {
         throw new TypeError(`Service ${config.name} has a format requirement that is not a non-empty list of formats.`);
       }
@@ -235,6 +249,12 @@ function validateServiceConfigRequirementsField(config: ServiceConfig<unknown>):
         }
       }
     }
+  }
+
+  // Format requirements are combined with AND, so they must share at least one format or the
+  // service could never be matched to an output format
+  if (requirements.some((r) => r.format) && getMatchableOutputFormats(config).length === 0) {
+    throw new TypeError(`Service ${config.name} has format requirements with no format in common.`);
   }
 }
 
@@ -354,19 +374,6 @@ function isCollectionMatch(
   return serviceConfig.capabilities?.all_collections || context.collectionIds.every((collectionId) => {
     return serviceConfig.collections?.map((sc) => sc.id).includes(collectionId);
   });
-}
-
-/**
- * Returns the output formats a service can be matched to. This is the service's
- * capabilities.output_formats restricted to the formats allowed by any format requirements,
- * since a service with a format requirement may only be invoked for one of those formats.
- * @param config - The service configuration
- * @returns The output formats the service can be matched to
- */
-function getMatchableOutputFormats(config: ServiceConfig<unknown>): string[] {
-  const outputFormats: string[] = getIn(config, 'capabilities.output_formats', []);
-  const formatRequirements = (config.requirements ?? []).filter((r) => r.format);
-  return outputFormats.filter((f) => formatRequirements.every((r) => r.format.includes(f)));
 }
 
 /**

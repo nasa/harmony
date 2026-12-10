@@ -285,6 +285,12 @@ describe('handleFormat', function () {
         handleFormat(operation, null, req);
         expect(req.context.requestedMimeTypes).to.not.include('');
       });
+
+      it('filters out mime types with a quality value of zero', function () {
+        req.headers.accept = 'image/png;q=0, image/tiff;q=0.5, text/csv';
+        handleFormat(operation, null, req);
+        expect(req.context.requestedMimeTypes).to.deep.equal(['text/csv', 'image/tiff']);
+      });
     });
 
     describe('when no Accept header is present', function () {

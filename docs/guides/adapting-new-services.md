@@ -151,7 +151,7 @@ The structure of an entry in the [services-uat.yml](../../config/services-uat.ym
     - exists: ['variableSubset']
     - exists: ['temporalSubset']
     - exists: ['spatialSubset']
-    - format: ['application/x-zarr'] # Only invoke the service if the user requested one of these output formats
+    - format: ['image/png']       # Only invoke the service if the user requested one of these output formats
   steps:
       - image: !Env ${QUERY_CMR_IMAGE} # The image to use for the first step in the chain
         is_sequential: true       # Required for query-cmr
@@ -171,7 +171,7 @@ Services may include an optional `requirements` list that controls when the serv
 
 - The `requirements` value is a YAML list of requirement objects. Top-level list entries are combined with logical AND (every entry must be satisfied).
 - A requirement object of the form `exists: [op1, op2, ...]` is satisfied if any one of the listed operations is present in the request (logical OR within that list).
-- A requirement object of the form `format: [mimeType1, mimeType2, ...]` is satisfied if the user specifically requested one of the listed output formats, either with the `format` query parameter or with a non-wildcard mime-type in the `Accept` header (logical OR within that list). Wildcard mime-types such as `*/*` or `image/*` do not count as requesting a specific format. Every listed format must also appear in the service's `capabilities.output_formats`.
+- A requirement object of the form `format: [mimeType1, mimeType2, ...]` is satisfied if the user specifically requested one of the listed output formats, either with the `format` query parameter or with a non-wildcard mime-type in the `Accept` header (logical OR within that list). Wildcard mime-types such as `*/*` or `image/*` do not count as requesting a specific format. Every listed format must also appear in the service's `capabilities.output_formats`, and if there is more than one `format` requirement they must have at least one format in common.
 
 - The supported requirements keys are `exists` and `format`.
 
