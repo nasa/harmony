@@ -490,7 +490,9 @@ function requiresReformatting(operation: DataOperation, context: RequestContext)
     return true;
   }
 
-  if (context.requestedMimeTypes && context.requestedMimeTypes.length > 0) {
+  // An empty list means the accept header was present but allowed no formats at all, which
+  // requires a reformat that no service can perform
+  if (context.requestedMimeTypes) {
     const anyMimeTypes = context.requestedMimeTypes.filter((m) => allowsAny(m));
     if (anyMimeTypes.length === 0) {
       return true;
@@ -773,7 +775,11 @@ export class UnsupportedOperation extends HttpError {
     }
 
     let message = `no operations can be performed on ${collections}`;
-    if (requestedOperations.length > 0) {
+    if (!operation.outputFormat && context.requestedMimeTypes?.length === 0) {
+      // The accept header only listed mime-types with a quality value of 0, so the request can't
+      // be satisfied regardless of any other operations
+      message = `the Accept header does not allow any output format for ${collections}`;
+    } else if (requestedOperations.length > 0) {
       message = `the requested combination of operations: ${listToText(operations)}`
         + ` on ${collections} is unsupported`;
     } else if (requestedFormats.length > 0) {
@@ -890,7 +896,7 @@ function filterOutputFormatMatches(
 ): ServiceConfig<unknown>[] {
   let services = [];
   const requestedFormats = getRequestedFormats(operation, context);
-  if (requestedFormats.length > 0) {
+  if (requiresReformatting(operation, context)) {
     const outputFormat = selectFormat(operation, context, configs);
     if (outputFormat) {
       services = selectServicesForFormat(outputFormat, configs);

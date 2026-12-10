@@ -425,6 +425,19 @@ describe('services.chooseServiceConfig with format requirements', function () {
     }
   });
 
+  describe('when the accept header is present but allows no formats', function () {
+    it('rejects the request instead of choosing a default service', function () {
+      expect(() => chooseServiceConfig(this.operation, buildContext([]), this.config))
+        .to.throw(UnsupportedOperation, `the Accept header does not allow any output format for ${defaultCollection}`);
+    });
+
+    it('rejects the request when best effort matching would otherwise apply', function () {
+      this.operation.boundingRectangle = [0, 0, 10, 10];
+      expect(() => chooseServiceConfig(this.operation, buildContext([]), this.config))
+        .to.throw(UnsupportedOperation, `the Accept header does not allow any output format for ${defaultCollection}`);
+    });
+  });
+
   describe('when the accept header prefers a different format over the required format', function () {
     it('uses the other service for the preferred format', function () {
       const serviceConfig = chooseServiceConfig(this.operation, buildContext([netcdf, zarr]), this.config);

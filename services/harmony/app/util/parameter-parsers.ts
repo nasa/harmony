@@ -183,13 +183,18 @@ export function handleFormat(
     sanitizedFormat = mimeTypeAliases[sanitizedFormat] ?? sanitizedFormat;
     operation.outputFormat = harmonyNameToMimeType[sanitizedFormat] ?? sanitizedFormat;
   } else if (req.headers.accept) {
-    const acceptedMimeTypes = parseAcceptHeader(req.headers.accept);
-    req.context.requestedMimeTypes = acceptedMimeTypes
-      // A quality value of 0 means the mime-type is not acceptable
-      .filter((v: { qualityValue: number }) => v.qualityValue > 0)
-      // Mime-types are case insensitive, and the format parameter is lowercased as well
-      .map((v: { mimeType: string }) => v.mimeType.toLowerCase())
-      .filter((v) => v);
+    const acceptedMimeTypes = (parseAcceptHeader(req.headers.accept) as { mimeType: string, qualityValue: number }[])
+      .filter((v) => v.mimeType);
+    // A header with no mime-types at all is treated as if it were absent
+    if (acceptedMimeTypes.length > 0) {
+      req.context.requestedMimeTypes = acceptedMimeTypes
+        // A quality value of 0 means the mime-type is not acceptable. If that leaves nothing,
+        // requestedMimeTypes is an empty list and the request is rejected rather than being
+        // treated as if there were no accept header.
+        .filter((v) => v.qualityValue > 0)
+        // Mime-types are case insensitive, and the format parameter is lowercased as well
+        .map((v) => v.mimeType.toLowerCase());
+    }
   }
 }
 
