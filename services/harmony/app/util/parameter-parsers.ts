@@ -187,7 +187,8 @@ export function handleFormat(
     req.context.requestedMimeTypes = acceptedMimeTypes
       // A quality value of 0 means the mime-type is not acceptable
       .filter((v: { qualityValue: number }) => v.qualityValue > 0)
-      .map((v: { mimeType: string }) => v.mimeType)
+      // Mime-types are case insensitive, and the format parameter is lowercased as well
+      .map((v: { mimeType: string }) => v.mimeType.toLowerCase())
       .filter((v) => v);
   }
 }

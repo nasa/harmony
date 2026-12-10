@@ -253,21 +253,24 @@ describe('services.yml format requirement validation', function () {
    * @param format - the value of the format requirement
    * @returns the service config
    */
-  function configWithFormatRequirement(format: any): any {
+  function configWithFormatRequirement(
+    format: any,
+    outputFormats = ['image/tiff', 'application/x-zarr'],
+  ): any {
     const configs = loadServiceConfigsFromFile(cmrEndpoints.prod, testServicesYmlFile);
     const config = configs[0];
-    config.capabilities.output_formats = ['application/netcdf', 'image/tiff', 'application/x-zarr'];
+    config.capabilities.output_formats = outputFormats;
     config.requirements = [{ format }];
     return config;
   }
 
-  it('accepts a format requirement for formats in the service capabilities', function () {
+  it('accepts a format requirement listing all of the output formats in the service capabilities', function () {
     const config = configWithFormatRequirement(['image/tiff', 'application/x-zarr']);
     expect(() => validateServiceConfig(config)).to.not.throw();
   });
 
   it('accepts a format requirement combined with an exists requirement', function () {
-    const config = configWithFormatRequirement(['image/tiff']);
+    const config = configWithFormatRequirement(['image/tiff'], ['image/tiff']);
     config.requirements.push({ exists: ['variableSubset'] });
     expect(() => validateServiceConfig(config)).to.not.throw();
   });
@@ -276,6 +279,12 @@ describe('services.yml format requirement validation', function () {
     const config = configWithFormatRequirement(['image/tiff', 'image/png']);
     expect(() => validateServiceConfig(config))
       .to.throw("has format requirement 'image/png' which is not included in capabilities");
+  });
+
+  it('rejects output formats in the service capabilities that the format requirement makes unreachable', function () {
+    const config = configWithFormatRequirement(['image/tiff']);
+    expect(() => validateServiceConfig(config))
+      .to.throw("lists output format 'application/x-zarr' in capabilities, but its format requirements mean it can never produce it");
   });
 
   it('rejects an empty format requirement', function () {
@@ -308,12 +317,39 @@ describe('services.yml format requirement validation', function () {
     const config = configWithFormatRequirement(['image/tiff']);
     config.requirements.push({ format: ['application/x-zarr'] });
     expect(() => validateServiceConfig(config))
-      .to.throw('has format requirements with no format in common');
+      .to.throw("lists output format 'image/tiff' in capabilities, but its format requirements mean it can never produce it");
   });
 
-  it('accepts format requirements that share a format', function () {
+  it('accepts multiple format requirements that each list all of the output formats', function () {
     const config = configWithFormatRequirement(['image/tiff', 'application/x-zarr']);
-    config.requirements.push({ format: ['application/x-zarr', 'application/netcdf'] });
+    config.requirements.push({ format: ['application/x-zarr', 'image/tiff'] });
+    expect(() => validateServiceConfig(config)).to.not.throw();
+  });
+
+  it('rejects multiple format requirements whose overlap leaves an output format unreachable', function () {
+    const config = configWithFormatRequirement(['image/tiff', 'application/x-zarr']);
+    config.requirements.push({ format: ['application/x-zarr'] });
+    expect(() => validateServiceConfig(config))
+      .to.throw("lists output format 'image/tiff' in capabilities, but its format requirements mean it can never produce it");
+  });
+
+  it('accepts a step format conditional with a reachable format', function () {
+    const config = configWithFormatRequirement(['image/tiff', 'application/x-zarr']);
+    config.steps[1].conditional = { format: ['image/tiff', ''] };
+    expect(() => validateServiceConfig(config)).to.not.throw();
+  });
+
+  it('rejects a step format conditional that only matches when no format is requested', function () {
+    const config = configWithFormatRequirement(['image/tiff', 'application/x-zarr']);
+    config.steps[1].conditional = { format: [''] };
+    expect(() => validateServiceConfig(config))
+      .to.throw('has a format conditional that can never be met because of the service\'s format requirements');
+  });
+
+  it('accepts a step format conditional of no format when the service has no format requirement', function () {
+    const config = configWithFormatRequirement(['image/tiff']);
+    config.requirements = [];
+    config.steps[1].conditional = { format: [''] };
     expect(() => validateServiceConfig(config)).to.not.throw();
   });
 
