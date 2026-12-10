@@ -1,13 +1,17 @@
 /**
  * Get a list of all the services for the specified environment from the umm_s field in
  * services.yml and compare each record in services.yml to the UMM-S record in CMR noting
- * any mismatches between the configurations. Note: `services.yml` refers to either `services-uat.yml`
+ * any mismatches between the configurations. Also checks every service in services.yml for
+ * configuration problems that don't stop harmony from starting, but should be fixed before the
+ * configuration is deployed. Note: `services.yml` refers to either `services-uat.yml`
  * or `services-prod.yml` based on the environment.
  */
 
 import { exit } from 'process';
 
-import { loadServiceConfigs } from '../services/harmony/app/models/services';
+import {
+  getFormatRequirementMismatches, loadServiceConfigs,
+} from '../services/harmony/app/models/services';
 import { ServiceConfig } from '../services/harmony/app/models/services/base-service';
 import { cmrApiConfig, CmrUmmService, getServicesByIds } from '../services/harmony/app/util/cmr';
 
@@ -116,6 +120,23 @@ export const allValidations = [
 ];
 
 /**
+ * Validates that a service's format requirements are consistent with its output formats, so
+ * the capabilities endpoint only lists formats the service can produce
+ *
+ * @param harmonyConfig - The service configuration defined in harmony services.yml
+ * @returns a list of validation failure messages
+ */
+function validateFormatRequirements(harmonyConfig: ServiceConfig<unknown>): string[] {
+  return getFormatRequirementMismatches(harmonyConfig);
+}
+
+// Validations of the services.yml configuration alone, run for every service including those
+// without a UMM-S record
+export const allConfigValidations = [
+  validateFormatRequirements,
+];
+
+/**
  * Performs all of the validations for the given UMM-S record and harmony service configuration
  * @param ummRecord - The UMM-S record
  * @param harmonyConfig - The service configuration defined in harmony services-uat.yml or services-prod.yml
@@ -160,7 +181,15 @@ async function runComparisons(environments = allEnvironments): Promise<void> {
     console.log(`*** Running service comparison for ${environment}`);
     cmrApiConfig.useToken = false;
     cmrApiConfig.baseURL = environment;
-    const harmonyServiceConfigs = loadServiceConfigs(environment)
+    const allHarmonyServiceConfigs = loadServiceConfigs(environment);
+    for (const harmonyConfig of allHarmonyServiceConfigs) {
+      const configMessages = allConfigValidations.flatMap((validationFn) => validationFn(harmonyConfig));
+      if (configMessages.length > 0) {
+        exitCode = 1;
+        console.log(`ERROR: Configuration errors for ${harmonyConfig.name}:\n    - ${configMessages.join('\n    - ')}`);
+      }
+    }
+    const harmonyServiceConfigs = allHarmonyServiceConfigs
       .filter((config) => config.umm_s); // Ignore any service definitions that do not point to a UMM-S record
     const ummConceptIds = harmonyServiceConfigs.map((config) => config.umm_s);
     const ummRecords = await getServicesByIds({ id: 'harmony-service-comparison-script' }, ummConceptIds, null);

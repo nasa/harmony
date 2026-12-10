@@ -441,6 +441,20 @@ describe('services.chooseServiceConfig with format requirements', function () {
     });
   });
 
+  describe('when the service has format requirements with no format in common', function () {
+    const service: ServiceConfig<unknown> = {
+      ...zarrService,
+      capabilities: { ...zarrService.capabilities, output_formats: [netcdf, zarr] },
+      requirements: [{ format: [zarr] }, { format: [netcdf] }],
+    };
+
+    it('does not match the service even when the user requests every format', function () {
+      const context = buildContext([zarr, netcdf, '*/*']);
+      expect(() => chooseServiceConfig(this.operation, context, [service]))
+        .to.throw(UnsupportedOperation, 'zarr-only-when-requested-service requires reformatting to');
+    });
+  });
+
   describe('when the service has both exists and format requirements', function () {
     const service: ServiceConfig<unknown> = {
       ...zarrService,
