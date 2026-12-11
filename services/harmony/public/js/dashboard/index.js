@@ -37,6 +37,10 @@ const STATUS_SERIES = [
   { key: 'failed', label: 'Failed', color: token('--viz-status-critical') },
   { key: 'canceled', label: 'Canceled', color: token('--viz-neutral') },
 ];
+// Canceling or failing a job cancels all of its remaining work items at once, so canceled work
+// items arrive in spikes that would flatten the rest of a chart of work items over time. Those
+// charts leave them out, and report them in the legend, tooltip, and table instead.
+const CHARTED_STATUS_SERIES = STATUS_SERIES.filter((ser) => ser.key !== 'canceled');
 const DURATION_SERIES = [
   { key: 'avgDurationMs', label: 'Average', color: token('--viz-series-1') },
   { key: 'p95DurationMs', label: 'p95', color: token('--viz-series-2') },
@@ -439,16 +443,21 @@ function statusCount(count, status, scope = {}) {
  */
 function statusLegend(scope = {}) {
   return h('ul', { className: 'viz-legend', 'aria-label': 'Legend' },
-    STATUS_SERIES.map((ser) => h('li', {},
-      h('button', {
-        type: 'button',
-        className: 'btn-legend',
-        title: `Show the jobs with ${ser.key} work items`,
-        'aria-haspopup': 'dialog',
-        onClick: () => openStatusJobs(ser.key, scope),
-      },
-      h('span', { className: 'viz-key-rect', style: `background:${ser.color}` }),
-      ser.label))));
+    STATUS_SERIES.map((ser) => {
+      const charted = CHARTED_STATUS_SERIES.includes(ser);
+      return h('li', {},
+        h('button', {
+          type: 'button',
+          className: 'btn-legend',
+          title: `Show the jobs with ${ser.key} work items`,
+          'aria-haspopup': 'dialog',
+          onClick: () => openStatusJobs(ser.key, scope),
+        },
+        charted
+          ? h('span', { className: 'viz-key-rect', style: `background:${ser.color}` })
+          : h('span', { className: 'viz-key-rect viz-key-uncharted', style: `border-color:${ser.color}` }),
+        charted ? ser.label : `${ser.label} (not charted)`));
+    }));
 }
 
 /**
@@ -538,7 +547,8 @@ function bucketTitle(range, t) {
 }
 
 /**
- * Renders a card with a stacked column chart of work items by status over time
+ * Renders a card with a stacked column chart of work items by status over time. Canceled work
+ * items are left out of the chart (see CHARTED_STATUS_SERIES) but shown in its table.
  * @param {HTMLElement} container - the card element
  * @param {object} data - an API response with range and series
  * @param {string} title - the card title
@@ -546,17 +556,20 @@ function bucketTitle(range, t) {
  */
 function renderCompletionsCard(container, data, title, scope = {}) {
   const { series, range } = data;
+  const canceled = series.reduce((sum, p) => sum + p.canceled, 0);
   chartCard(container, {
     title,
-    subtitle: `Per ${describeBucket(range.bucketMs)} · select a status to see its jobs`,
+    subtitle: `Per ${describeBucket(range.bucketMs)} · ${formatCount(canceled)} canceled not charted`
+      + ' · select a status to see its jobs',
     legend: statusLegend(scope),
     renderChart: (el) => columnChart(el, {
       count: series.length,
-      series: STATUS_SERIES,
+      series: CHARTED_STATUS_SERIES,
       valueAt: (i, key) => series[i][key],
       xLabel: (i) => formatTimeLabel(new Date(series[i].t), spanOf(range)),
       tooltipTitle: (i) => bucketTitle(range, series[i].t),
-      tooltipFooter: (i) => `Total ${formatCount(STATUS_SERIES.reduce((sum, ser) => sum + series[i][ser.key], 0))}`,
+      tooltipFooter: (i) => `Total ${formatCount(CHARTED_STATUS_SERIES.reduce((sum, ser) => sum + series[i][ser.key], 0))}`
+        + ` · ${formatCount(series[i].canceled)} canceled (not charted)`,
       formatValue: formatCount,
       formatTick: formatCompact,
       ariaLabel: `${title}, stacked by status`,
