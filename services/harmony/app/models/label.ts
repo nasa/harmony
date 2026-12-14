@@ -137,6 +137,66 @@ export async function getLabelsForJob(
 }
 
 /**
+ * Returns the labels for each of the given jobs
+ * @param trx - the transaction to use for querying
+ * @param jobIds - the UUIDs associated with the jobs
+ *
+ * @returns A promise that resolves to a map of job ID to an array of label strings, sorted
+ * by value. Jobs with no labels are not included in the map.
+ */
+export async function getLabelsForJobs(
+  trx: Transaction,
+  jobIds: string[],
+): Promise<Record<string, string[]>> {
+  const labelsByJob: Record<string, string[]> = {};
+  if (jobIds.length === 0) return labelsByJob;
+
+  const rows = await trx(JOBS_LABELS_TABLE)
+    .whereIn(`${JOBS_LABELS_TABLE}.job_id`, jobIds)
+    .innerJoin(LABELS_TABLE, `${JOBS_LABELS_TABLE}.label_id`, '=', `${LABELS_TABLE}.id`)
+    .orderBy([`${LABELS_TABLE}.value`])
+    .select([`${JOBS_LABELS_TABLE}.job_id`, `${LABELS_TABLE}.value`]);
+
+  for (const row of rows) {
+    (labelsByJob[row.job_id] ??= []).push(row.value);
+  }
+
+  return labelsByJob;
+}
+
+/**
+ * Returns the ids of the labels with the given values
+ * @param trx - the transaction to use for querying
+ * @param values - the label values to look up
+ * @param username - if provided, only return the ids of labels this user has applied to at
+ * least one of their jobs. Every label written to a job is also recorded for the job owner in
+ * the users_labels table, so a user cannot have jobs with a label that is not returned here.
+ *
+ * @returns A promise that resolves to an array of label ids. Values that do not match an
+ * existing label (or one used by the given user) are ignored.
+ */
+export async function getLabelIds(
+  trx: Transaction,
+  values: string[],
+  username?: string,
+): Promise<number[]> {
+  if (values.length === 0) return [];
+
+  const rows = await trx(LABELS_TABLE)
+    .select(`${LABELS_TABLE}.id`)
+    .whereIn(`${LABELS_TABLE}.value`, values)
+    .modify((queryBuilder) => {
+      if (username) {
+        void queryBuilder
+          .innerJoin(USERS_LABELS_TABLE, `${USERS_LABELS_TABLE}.value`, '=', `${LABELS_TABLE}.value`)
+          .where(`${USERS_LABELS_TABLE}.username`, username);
+      }
+    });
+
+  return rows.map((row) => row.id);
+}
+
+/**
  * Returns the labels for a given user
  * @param trx - the transaction to use for querying
  * @param username - the username associated with the labels

@@ -270,8 +270,13 @@ describe('Work Backends', function () {
     });
 
     describe('output granules sizes', async function () {
-      let readCatalogLinksStub: SinonStub;
+      let readItemDataFileLinksStub: SinonStub;
       let sizeOfObjectStub: SinonStub;
+      // two catalogs with one STAC item each, as output by query-cmr
+      const twoCatalogResults = [
+        getStacLocation({ id: workItemRecord.id, jobID: workItemRecord.jobID }, 'catalog0.json'),
+        getStacLocation({ id: workItemRecord.id, jobID: workItemRecord.jobID }, 'catalog1.json'),
+      ];
       describe('when a work item provides all the granule sizes', async function () {
         hookJobCreation(jobRecord);
         hookWorkflowStepCreation(workflowStepRecord);
@@ -295,17 +300,17 @@ describe('Work Backends', function () {
         };
         before(async () => {
           await fakeServiceStacOutput(successfulWorkItemRecord.jobID, successfulWorkItemRecord.id);
-          readCatalogLinksStub = sinon.stub(stac, 'getCatalogLinks');
+          readItemDataFileLinksStub = sinon.stub(stac, 'getItemDataFileLinks');
           sizeOfObjectStub = sinon.stub(aggregationBatch, 'sizeOfObject');
         });
         after(async () => {
-          readCatalogLinksStub.restore();
+          readItemDataFileLinksStub.restore();
           sizeOfObjectStub.restore();
         });
         hookWorkItemUpdate((r) => r.send(successfulWorkItemRecord));
 
         it('does not read the STAC catalog', async function () {
-          expect(readCatalogLinksStub.callCount).to.equal(0);
+          expect(readItemDataFileLinksStub.callCount).to.equal(0);
         });
 
         it('does not look up the granule sizes', async function () {
@@ -333,31 +338,32 @@ describe('Work Backends', function () {
           ...workItemRecord,
           ...{
             status: WorkItemStatus.SUCCESSFUL,
-            results: [getStacLocation({ id: workItemRecord.id, jobID: workItemRecord.jobID }, 'catalog.json')],
+            results: twoCatalogResults,
             scrollID: '-1234',
             duration: 0,
             outputItemSizes: [12340000000000, 0],
           },
         };
         before(async () => {
-          await fakeServiceStacOutput(successfulWorkItemRecord.jobID, successfulWorkItemRecord.id);
-          readCatalogLinksStub = sinon.stub(stac, 'getCatalogLinks')
+          await fakeServiceStacOutput(successfulWorkItemRecord.jobID, successfulWorkItemRecord.id, 2, 1, true);
+          readItemDataFileLinksStub = sinon.stub(stac, 'getItemDataFileLinks')
             .callsFake((_) => ['s3://abc/foo.nc', 'http://abc/bar.nc']);
           sizeOfObjectStub = sinon.stub(aggregationBatch, 'sizeOfObject')
             .callsFake(async (_) => 7000000000);
         });
         after(async () => {
-          readCatalogLinksStub.restore();
+          readItemDataFileLinksStub.restore();
           sizeOfObjectStub.restore();
         });
         hookWorkItemUpdate((r) => r.send(successfulWorkItemRecord));
 
-        it('reads the STAC catalog', async function () {
-          expect(readCatalogLinksStub.callCount).to.equal(1);
+        it('reads the links for the STAC item missing a size', async function () {
+          expect(readItemDataFileLinksStub.callCount).to.equal(1);
         });
 
-        it('looks up the missing the granule sizes', async function () {
+        it('looks up the missing granule size from S3 only, since the next step is not batched', async function () {
           expect(sizeOfObjectStub.callCount).to.equal(1);
+          expect(sizeOfObjectStub.firstCall.args[0]).to.equal('s3://abc/foo.nc');
         });
 
         it('uses the granule sizes provided by the service', async function () {
@@ -381,33 +387,34 @@ describe('Work Backends', function () {
           ...workItemRecord,
           ...{
             status: WorkItemStatus.SUCCESSFUL,
-            results: [getStacLocation({ id: workItemRecord.id, jobID: workItemRecord.jobID }, 'catalog.json')],
+            results: twoCatalogResults,
             scrollID: '-1234',
             duration: 0,
           },
         };
         before(async () => {
-          await fakeServiceStacOutput(successfulWorkItemRecord.jobID, successfulWorkItemRecord.id);
-          readCatalogLinksStub = sinon.stub(stac, 'getCatalogLinks')
+          await fakeServiceStacOutput(successfulWorkItemRecord.jobID, successfulWorkItemRecord.id, 2, 1, true);
+          readItemDataFileLinksStub = sinon.stub(stac, 'getItemDataFileLinks')
             .callsFake((_) => ['s3://abc/foo.nc', 'http://abc/bar.nc']);
           sizeOfObjectStub = sinon.stub(aggregationBatch, 'sizeOfObject')
             .callsFake(async (_) => 7000000000);
         });
         after(async () => {
-          readCatalogLinksStub.restore();
+          readItemDataFileLinksStub.restore();
           sizeOfObjectStub.restore();
         });
         hookWorkItemUpdate((r) => r.send(successfulWorkItemRecord));
 
-        it('reads the STAC catalog', async function () {
-          expect(readCatalogLinksStub.callCount).to.equal(1);
+        it('reads the links for each STAC item', async function () {
+          expect(readItemDataFileLinksStub.callCount).to.equal(2);
         });
 
-        it('looks up the granule sizes', async function () {
+        it('looks up the granule sizes from S3 only, since the next step is not batched', async function () {
           expect(sizeOfObjectStub.callCount).to.equal(2);
+          expect(sizeOfObjectStub.args.map((args) => args[0])).to.eql(['s3://abc/foo.nc', 's3://abc/foo.nc']);
         });
 
-        it('uses the granule sizes provided by the service', async function () {
+        it('records one size per STAC item', async function () {
           const updatedWorkItem = await getWorkItemById(db, this.workItem.id);
           expect(updatedWorkItem.outputItemSizes).to.eql([7000000000, 7000000000]);
         });

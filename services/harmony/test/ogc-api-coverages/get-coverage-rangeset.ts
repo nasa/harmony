@@ -721,9 +721,11 @@ describe('OGC API Coverages - getCoverageRangeset', function () {
         });
       hookRedirect('jdoe1');
 
-      it('reports the correct granule count', function () {
+      // The count is corrected to the CMR hits later, when query-cmr reports its granule
+      // validation results, so initially it reflects every granuleId requested
+      it('initially reports the number of requested granuleIds', function () {
         const job = JSON.parse(this.res.text);
-        expect(job.numInputGranules).to.equal(1);
+        expect(job.numInputGranules).to.equal(3);
       });
     });
   });
@@ -852,7 +854,7 @@ describe('OGC API Coverages - getCoverageRangeset', function () {
         const body = JSON.parse(this.res.text);
         expect(body).to.eql({
           code: 'harmony.UnsupportedOperation',
-          description: 'Error: the requested combination of operations: reformatting to text/plain on C1233800302-EEDTEST is unsupported',
+          description: 'Error: the requested output format text/plain is not supported for C1233800302-EEDTEST',
         });
       });
     });
@@ -1231,7 +1233,7 @@ describe('OGC API Coverages - getCoverageRangeset with a collection not configur
       const body = JSON.parse(this.res.text);
       expect(body).to.eql({
         code: 'harmony.UnsupportedOperation',
-        description: 'Error: the requested combination of operations: reformatting to image/png on C1243745256-EEDTEST is unsupported',
+        description: 'Error: the requested output format image/png is not supported for C1243745256-EEDTEST',
       });
     });
 

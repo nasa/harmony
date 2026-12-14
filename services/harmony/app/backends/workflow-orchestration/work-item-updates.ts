@@ -629,7 +629,10 @@ export async function preprocessWorkItem(
       logger.info('timing.HWIUWJI.readCatalogItems.end', { durationMs });
     }
     const resultStartTime = new Date().getTime();
-    outputItemSizes = await resultItemSizes(update, operation, logger);
+    // sizes are needed to enforce the batch size limit when the next step batches its inputs,
+    // otherwise they are informational only and not worth slow HTTP requests to obtain
+    const lookUpHttpSizes = !!(nextWorkflowStep?.hasAggregatedOutput && nextWorkflowStep.isBatched);
+    outputItemSizes = await resultItemSizes(update, operation, logger, lookUpHttpSizes);
     durationMs = new Date().getTime() - resultStartTime;
     logger.info('timing.HWIUWJI.getResultItemSize.end', { durationMs });
   } catch (e) {

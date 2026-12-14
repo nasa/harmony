@@ -1,9 +1,9 @@
 import * as path from 'path';
 
-import { IsBoolean, IsInt, IsNotEmpty, IsPositive, Matches, Max, Min } from 'class-validator';
+import { IsBoolean, IsInt, IsNotEmpty, IsPositive, IsUrl, Matches, Max, Min } from 'class-validator';
 import _ from 'lodash';
 
-import { HarmonyEnv, memorySizeRegex } from '@harmony/util/env';
+import { HarmonyEnv, hostRegexWhitelist, memorySizeRegex } from '@harmony/util/env';
 
 //
 // harmony env module
@@ -25,6 +25,10 @@ class HarmonyServerEnv extends HarmonyEnv {
   oauthPassword: string;
 
   oauthUid: string;
+
+  @IsInt()
+  @Min(1)
+  edlTimeoutMs: number;
 
   @IsNotEmpty()
   sharedSecretKey: string;
@@ -100,6 +104,18 @@ class HarmonyServerEnv extends HarmonyEnv {
   @IsInt()
   @Min(1)
   maxBatchSizeInBytes: number;
+
+  @IsInt()
+  @Min(1)
+  objectSizeRequestTimeoutMs: number;
+
+  @IsInt()
+  @Min(0)
+  objectSizeRequestTimeoutRetries: number;
+
+  @IsInt()
+  @Min(1)
+  objectSizeRequestConcurrency: number;
 
   @IsInt()
   @Min(0)
@@ -211,6 +227,18 @@ class HarmonyServerEnv extends HarmonyEnv {
 
   @IsBoolean()
   allowServiceSelection: boolean;
+
+  // Begin analytics query page variables
+  @IsUrl(hostRegexWhitelist)
+  analyticsQueryUrl: string;
+
+  @IsNotEmpty()
+  analyticsQuerySharedSecret: string;
+
+  @IsInt()
+  @Min(1)
+  analyticsQueryRequestTimeoutMs: number;
+  // End analytics query page variables
 }
 
 const localPath = path.resolve(__dirname, '../../env-defaults');

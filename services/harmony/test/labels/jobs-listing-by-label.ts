@@ -190,4 +190,45 @@ describe('Get jobs listing by label', function () {
     });
   });
 
+  describe('Searching for multiple labels where one job matches more than one of the labels', function () {
+    hookJobListing({ username: 'joe', label: ['apple', 'banana', 'taco'] });
+    it('returns an HTTP success response', function () {
+      expect(this.res.statusCode).to.equal(200);
+    });
+
+    it('returns each matching job only once', function () {
+      const listing = JSON.parse(this.res.text);
+      expect(listing.count).to.equal(2);
+      expect(listing.jobs.map((j) => j.jobID)).to.eql([joeJob1.jobID, joeJob2.jobID]);
+    });
+
+    it('returns the full set of labels in the matched jobs', function () {
+      const listing = JSON.parse(this.res.text);
+      expect(new Set(listing.jobs[0].labels)).to.eql(joeJob1Labels);
+      expect(new Set(listing.jobs[1].labels)).to.eql(joeJob2Labels);
+    });
+  });
+
+  describe('Searching for a label that matches more jobs than fit on one page', function () {
+    hookJobListing({ username: 'joe', label: 'taco', limit: 1, page: 2 });
+    it('returns an HTTP success response', function () {
+      expect(this.res.statusCode).to.equal(200);
+    });
+
+    it('returns the total count of matching jobs', function () {
+      const listing = JSON.parse(this.res.text);
+      expect(listing.count).to.equal(2);
+    });
+
+    it('returns only the job on the requested page', function () {
+      const listing = JSON.parse(this.res.text);
+      expect(listing.jobs.map((j) => j.jobID)).to.eql([joeJob2.jobID]);
+    });
+
+    it('returns the full set of labels for the job on the requested page', function () {
+      const listing = JSON.parse(this.res.text);
+      expect(new Set(listing.jobs[0].labels)).to.eql(joeJob2Labels);
+    });
+  });
+
 });

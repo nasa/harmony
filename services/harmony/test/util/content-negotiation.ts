@@ -11,6 +11,15 @@ describe('util/content-negotiation', function () {
         qualityValue: 1.0,
       }]);
     });
+    it('parses an uppercase quality value parameter name', function () {
+      expect(parseAcceptHeader('image/png;Q=0, image/tiff;Q=0.5')).to.eql([{
+        mimeType: 'image/tiff',
+        qualityValue: 0.5,
+      }, {
+        mimeType: 'image/png',
+        qualityValue: 0,
+      }]);
+    });
     it('orders the mime-types in descending quality value order', function () {
       expect(parseAcceptHeader('*/*;q=0.02, image/png;q=0.125, image/tiff;q=0.1')).to.eql([{
         mimeType: 'image/png',

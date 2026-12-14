@@ -140,12 +140,17 @@ CASPER_SERVICE_QUEUE_URLS='["ghcr.io/nasa/harmony-casper:latest,http://sqs.us-we
 HARMONY_FLOW_SERVICE_QUEUE_URLS='["ghcr.io/nasa/harmony-flow:latest,http://sqs.us-west-2.localhost.localstack.cloud:4566/000000000000/harmony-flow.fifo"]'
 MAKE_MATCHUP_SERVICE_QUEUE_URLS='["seadas/satellite-in-situ-matchup:1.0.0,http://sqs.us-west-2.localhost.localstack.cloud:4566/000000000000/make-matchup.fifo"]'
 HARMONY_VARIABLE_FAN_OUT_SERVICE_QUEUE_URLS='["ghcr.io/nasa/harmony-variable-fan-out:latest,http://sqs.us-west-2.localhost.localstack.cloud:4566/000000000000/harmony-variable-fan-out.fifo"]'
+COMPOSITOR_SERVICE_QUEUE_URLS='["ghcr.io/srizvi-nasa/harmony-compositor:latest,http://sqs.us-west-2.localhost.localstack.cloud:4566/000000000000/compositor.fifo"]'
 
 # The number of seconds to allow a pod to continue processing an active request before terminating a pod
 DEFAULT_POD_GRACE_PERIOD_SECS=14400
 
 # page size to use with CMR calls
 CMR_MAX_PAGE_SIZE=2000
+
+# The number of milliseconds to wait for a CMR call (including reading the response body) before
+# giving up on it and returning an error
+CMR_TIMEOUT_MS=300000
 
 # True if compressed CMR responses are allowed, in some environments compressed responses fail
 CMR_ALLOW_COMPRESSION=false
@@ -201,9 +206,9 @@ CMR_CACHE_SIZE=256000000
 CMR_CACHE_TTL=600000
 
 # How many days of a user's user_work_history to average when seeding the average_duration of a
-# new job's (or a resumed job's) user_work rows for a service, so that duration based fair queueing
-# (ENABLE_DURATION_BASED_FAIR_QUEUEING in the work-scheduler) can classify the job as slow or fast
-# before any of its own work items complete. Only the user's 100 most recent jobs for the service
+# new job's (or a resumed job's) user_work rows for a service, so that duration aware fair queueing
+# (FAIR_QUEUEING_POLICY duration-based or fair-share-fast-lane in the work-scheduler) can classify the
+# job as slow or fast before any of its own work items complete. Only the user's 100 most recent jobs for the service
 # are averaged. Has no effect on slot based fair queueing, which doesn't use average_duration.
 # Should not exceed USER_WORK_HISTORY_RETENTION_DAYS in the cron service. 0 disables seeding.
 USER_WORK_DURATION_SEED_LOOKBACK_DAYS=7

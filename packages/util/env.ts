@@ -166,6 +166,10 @@ export class HarmonyEnv {
   @Min(1)
   cmrMaxPageSize: number;
 
+  @IsInt()
+  @Min(1)
+  cmrTimeoutMs: number;
+
   @IsBoolean()
   cmrAllowCompression: boolean;
 

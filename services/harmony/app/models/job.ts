@@ -8,7 +8,9 @@ import { truncateString } from '@harmony/util/string';
 
 import JobLink, { getLinksForJob, JobLinkOrRecord } from './job-link';
 import JobMessage from './job-message';
-import { getLabelsForJob, JOBS_LABELS_TABLE, LABELS_TABLE, setLabelsForJob } from './label';
+import {
+  getLabelIds, getLabelsForJob, getLabelsForJobs, JOBS_LABELS_TABLE, setLabelsForJob,
+} from './label';
 import DBRecord from './record';
 import { setReadyCountToZero } from './user-work';
 import { getTotalWorkItemSizesForJobID } from './work-item';
@@ -603,40 +605,39 @@ export class Job extends DBRecord implements JobRecord {
     includeLabels = false,
   ): Promise<{ data: Job[]; pagination: ILengthAwarePagination }> {
     let query;
-    const labelDelimiter = '*&%$#'; // can't use comma because some labels contain commas
     if (includeLabels) {
+      // Labels are not joined here; they are loaded below for just the jobs on the requested
+      // page. Joining and aggregating them in this query forces the database to do that work for
+      // every matching job, and the pagination count query repeats it without a limit.
+      query = tx(Job.table)
+        .select(`${Job.table}.*`)
+        .where(setTableNameForWhereClauses(Job.table, constraints.where))
+        .orderBy(
+          constraints?.orderBy?.field ?? 'createdAt',
+          constraints?.orderBy?.value ?? 'desc')
+        .modify((queryBuilder) => modifyQuery(queryBuilder, constraints));
       if (constraints.labels) { // Requesting to limit the jobs based on the provided labels
-        query = tx(Job.table)
-          .select(`${Job.table}.*`, tx.raw(`STRING_AGG(${LABELS_TABLE}.value, '${labelDelimiter}' order by value) AS label_values`))
-          .leftOuterJoin(`${JOBS_LABELS_TABLE}`, `${Job.table}.jobID`, '=', `${JOBS_LABELS_TABLE}.job_id`)
-          .leftOuterJoin(`${LABELS_TABLE}`, `${JOBS_LABELS_TABLE}.label_id`, '=', `${LABELS_TABLE}.id`)
-          // Subquery that filters to get the list of jobIDs that match any of the provided labels
-          // Need to do this as a subquery otherwise the labels field in the jobs only include
-          // labels that were in the query rather than the full list of labels for each job
-          .whereIn(`${Job.table}.jobID`, function () {
-            void this.select(`${JOBS_LABELS_TABLE}.job_id`)
-              .from(`${JOBS_LABELS_TABLE}`)
-              .leftOuterJoin(`${LABELS_TABLE}`, `${JOBS_LABELS_TABLE}.label_id`, '=', `${LABELS_TABLE}.id`)
-              .whereIn(`${LABELS_TABLE}.value`, constraints.labels)
-              .groupBy(`${JOBS_LABELS_TABLE}.job_id`);
-          })
-          .where(setTableNameForWhereClauses(Job.table, constraints.where))
-          .groupBy(`${Job.table}.id`)
-          .orderBy(
-            constraints?.orderBy?.field ?? 'createdAt',
-            constraints?.orderBy?.value ?? 'desc')
-          .modify((queryBuilder) => modifyQuery(queryBuilder, constraints));
-      } else {
-        query = tx(Job.table)
-          .select(`${Job.table}.*`, tx.raw(`STRING_AGG(${LABELS_TABLE}.value, '${labelDelimiter}' order by value) AS label_values`))
-          .leftOuterJoin(`${JOBS_LABELS_TABLE}`, `${Job.table}.jobID`, '=', `${JOBS_LABELS_TABLE}.job_id`)
-          .leftOuterJoin(`${LABELS_TABLE}`, `${JOBS_LABELS_TABLE}.label_id`, '=', `${LABELS_TABLE}.id`)
-          .where(setTableNameForWhereClauses(Job.table, constraints.where))
-          .groupBy(`${Job.table}.id`)
-          .orderBy(
-            constraints?.orderBy?.field ?? 'createdAt',
-            constraints?.orderBy?.value ?? 'desc')
-          .modify((queryBuilder) => modifyQuery(queryBuilder, constraints));
+        // Look up the label ids first and filter on them directly rather than joining to the
+        // labels table. With a join the planner cannot tell how many jobs a label is attached to
+        // and assumes an average label, so for common labels such as 'harmony-py' (added by
+        // harmony-py by default) it picks a plan that reads every job with that label across all
+        // users. With literal ids it uses the per-label statistics and picks a per-user plan.
+        // When filtering by user, only labels that user has used are returned.
+        const labelIds = await getLabelIds(tx, constraints.labels, constraints.where?.username);
+        if (labelIds.length === 0) {
+          // No job can match. Use a constant false condition so the database skips the scan
+          // entirely; otherwise it checks the label on every one of the user's jobs, which takes
+          // minutes for users with many jobs.
+          query = query.whereRaw('1 = 0');
+        } else {
+          // Correlated EXISTS so that the label filter is checked per candidate job
+          query = query.whereExists(function () {
+            void this.select(tx.raw('1'))
+              .from(`${JOBS_LABELS_TABLE} as label_filter_jl`)
+              .whereColumn('label_filter_jl.job_id', '=', `${Job.table}.jobID`)
+              .whereIn('label_filter_jl.label_id', labelIds);
+          });
+        }
       }
     } else {
       query = tx(Job.table)
@@ -651,15 +652,11 @@ export class Job extends DBRecord implements JobRecord {
     query = query.paginate({ currentPage, perPage, isLengthAware: true });
     const items = await query;
 
-    const jobs: Job[] = items.data.map((j: JobWithLabels) => {
-      const job = new Job(j);
-      if (includeLabels && j.label_values) {
-        job.labels = j.label_values.split(labelDelimiter);
-      } else {
-        job.labels = [];
-      }
-      return job;
-    });
+    const jobs: Job[] = items.data.map((j: JobRecord) => new Job(j));
+    const labelsByJob = includeLabels ? await getLabelsForJobs(tx, jobs.map((job) => job.jobID)) : {};
+    for (const job of jobs) {
+      job.labels = labelsByJob[job.jobID] ?? [];
+    }
 
     return {
       data: jobs,
@@ -1337,8 +1334,4 @@ export class Job extends DBRecord implements JobRecord {
   getStepsUrl(urlRoot: string): string | undefined {
     return urlRoot ? `${urlRoot}/jobs/${this.jobID}/steps` : undefined;
   }
-}
-
-interface JobWithLabels extends Job {
-  label_values: string; // comma-separated list
 }

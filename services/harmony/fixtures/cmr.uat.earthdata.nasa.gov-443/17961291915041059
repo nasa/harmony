@@ -1,0 +1,29 @@
+GET /search/grids.umm_json_v0_0_1?name=NoSuchGrid&page_size=2000
+accept: application/json
+accept-encoding: gzip,deflate
+
+HTTP/1.1 200 OK
+content-type: application/vnd.nasa.cmr.umm_results+json;version=0.0.1; charset=utf-8
+content-length: 30
+connection: keep-alive
+date: Tue, 01 Dec 2026 12:46:31 GMT
+content-md5: 0206ad0cbbe2f364002d4c926fc62c45
+server: ServerTokens ProductOnly
+vary: Accept-Encoding
+x-frame-options: SAMEORIGIN
+access-control-allow-origin: *
+x-xss-protection: 1; mode=block
+cmr-request-id: 076b85ad-4208-476e-87af-7f694b563578
+content-sha1: a3f0446627bbc85f29da8e6f6aaaaf1f0c1be5b4
+strict-transport-security: max-age=31536000; includeSubDomains; preload
+cmr-hits: 0
+access-control-expose-headers: CMR-Hits, CMR-Request-Id, X-Request-Id, CMR-Scroll-Id, CMR-Search-After, CMR-Timed-Out, CMR-Shapefile-Original-Point-Count, CMR-Shapefile-Simplified-Point-Count
+x-content-type-options: nosniff
+cmr-took: 7
+x-request-id: 076b85ad-4208-476e-87af-7f694b563578
+x-cache: Miss from cloudfront
+via: 1.1 f40ef15b69787e0ef910a83a639d263a.cloudfront.net (CloudFront)
+x-amz-cf-pop: IAD61-P11
+x-amz-cf-id: FDyqneUKsLZCq33M_KQaJD2l5L7-vQR3CrOSkHDTQwCC7IEhypN_gQ==
+
+{"hits":0,"took":6,"items":[]}

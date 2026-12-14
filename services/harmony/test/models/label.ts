@@ -4,7 +4,7 @@ import { expect } from 'chai';
 import { describe, it } from 'mocha';
 
 import { hookTransactionEach } from '../../../../packages/util/test/helpers/db';
-import { checkLabel, normalizeLabel, setLabelsForJob } from '../../app/models/label';
+import { checkLabel, getLabelIds, normalizeLabel, setLabelsForJob } from '../../app/models/label';
 import { buildJob, getFirstJob } from '../helpers/jobs';
 
 // unit tests for `checkLabel`
@@ -102,4 +102,37 @@ describe('label CRUD', function () {
   });
 
   // retrieving job labels is tested implicitly in the other tests
+});
+
+describe('getLabelIds', function () {
+  hookTransactionEach();
+  beforeEach(async function () {
+    const dummyJob = buildJob({ username: 'dummy' });
+    await dummyJob.save(this.trx);
+    await setLabelsForJob(this.trx, dummyJob.jobID, dummyJob.username, ['foo', 'bar']);
+    const otherJob = buildJob({ username: 'other' });
+    await otherJob.save(this.trx);
+    await setLabelsForJob(this.trx, otherJob.jobID, otherJob.username, ['bar', 'baz']);
+  });
+
+  it('returns an empty list when no values are given', async function () {
+    expect(await getLabelIds(this.trx, [])).to.eql([]);
+  });
+
+  it('returns the ids of existing labels and ignores values that are not labels', async function () {
+    const ids = await getLabelIds(this.trx, ['foo', 'bar', 'baz', 'missing']);
+    expect(ids.length).to.equal(3);
+  });
+
+  it('returns only the ids of labels the given user has used', async function () {
+    const allIds = await getLabelIds(this.trx, ['foo', 'bar', 'baz']);
+    const dummyIds = await getLabelIds(this.trx, ['foo', 'bar', 'baz'], 'dummy');
+    expect(dummyIds.length).to.equal(2);
+    expect(allIds).to.include.members(dummyIds);
+    expect(await getLabelIds(this.trx, ['baz'], 'dummy')).to.eql([]);
+  });
+
+  it('returns an empty list for a user with no labels', async function () {
+    expect(await getLabelIds(this.trx, ['foo', 'bar', 'baz'], 'nobody')).to.eql([]);
+  });
 });

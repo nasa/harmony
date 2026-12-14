@@ -247,6 +247,93 @@ describe('services.yml exists requirement validation', function () {
   });
 });
 
+describe('services.yml format requirement validation', function () {
+  /**
+   * Returns a test service config with the given format requirements
+   * @param format - the value of the format requirement
+   * @returns the service config
+   */
+  function configWithFormatRequirement(
+    format: any,
+    outputFormats = ['image/tiff', 'application/x-zarr'],
+  ): any {
+    const configs = loadServiceConfigsFromFile(cmrEndpoints.prod, testServicesYmlFile);
+    const config = configs[0];
+    config.capabilities.output_formats = outputFormats;
+    config.requirements = [{ format }];
+    return config;
+  }
+
+  it('accepts a format requirement listing all of the output formats in the service capabilities', function () {
+    const config = configWithFormatRequirement(['image/tiff', 'application/x-zarr']);
+    expect(() => validateServiceConfig(config)).to.not.throw();
+  });
+
+  it('accepts a format requirement combined with an exists requirement', function () {
+    const config = configWithFormatRequirement(['image/tiff'], ['image/tiff']);
+    config.requirements.push({ exists: ['variableSubset'] });
+    expect(() => validateServiceConfig(config)).to.not.throw();
+  });
+
+  // These are reported by the compare-services script, but must not stop harmony from starting
+  describe('when the format requirements are inconsistent with the output formats', function () {
+    it('accepts a format requirement for a format not in the service capabilities', function () {
+      const config = configWithFormatRequirement(['image/tiff', 'image/png']);
+      expect(() => validateServiceConfig(config)).to.not.throw();
+    });
+
+    it('accepts output formats in the service capabilities that the format requirement makes unreachable', function () {
+      const config = configWithFormatRequirement(['image/tiff']);
+      expect(() => validateServiceConfig(config)).to.not.throw();
+    });
+
+    it('accepts format requirements with no format in common', function () {
+      const config = configWithFormatRequirement(['image/tiff']);
+      config.requirements.push({ format: ['application/x-zarr'] });
+      expect(() => validateServiceConfig(config)).to.not.throw();
+    });
+
+    it('accepts a step format conditional that can never be met', function () {
+      const config = configWithFormatRequirement(['image/tiff', 'application/x-zarr']);
+      config.steps[1].conditional = { format: [''] };
+      expect(() => validateServiceConfig(config)).to.not.throw();
+    });
+  });
+
+  it('rejects an empty format requirement', function () {
+    const config = configWithFormatRequirement([]);
+    expect(() => validateServiceConfig(config))
+      .to.throw('format requirement that is not a non-empty list of formats');
+  });
+
+  it('rejects a format requirement that is not a list', function () {
+    const config = configWithFormatRequirement('image/tiff');
+    expect(() => validateServiceConfig(config))
+      .to.throw('format requirement that is not a non-empty list of formats');
+  });
+
+  [null, false, ''].forEach((format) => {
+    it(`rejects a format requirement of ${JSON.stringify(format)}`, function () {
+      const config = configWithFormatRequirement(format);
+      expect(() => validateServiceConfig(config))
+        .to.throw('format requirement that is not a non-empty list of formats');
+    });
+  });
+
+  it('accepts a requirement with no format key', function () {
+    const config = configWithFormatRequirement(['image/tiff']);
+    config.requirements = [{ exists: ['variableSubset'] }];
+    expect(() => validateServiceConfig(config)).to.not.throw();
+  });
+
+  it('rejects an unknown requirement key', function () {
+    const config = configWithFormatRequirement(['image/tiff']);
+    config.requirements = [{ formats: ['image/tiff'] }];
+    expect(() => validateServiceConfig(config))
+      .to.throw("invalid requirement key 'formats'. Valid keys are: exists, format");
+  });
+});
+
 describe('Services.yml validation', function () {
 
   describe('harmony getServiceConfigs returned service configuaration is valid', function () {
@@ -369,5 +456,62 @@ describe('Services.yml validation', function () {
       const configs = loadServiceConfigsFromFile(cmrEndpoints.prod, testServicesYmlFile);
       expect(() => configs.forEach(validateServiceConfig)).to.throw(/Service with-unsupported-step-operation step with image .*? has operation 'variableSubset' which is not included in capabilities./);
     });
+  });
+});
+
+describe('loadServiceConfigsFromFile enabled flag', function () {
+  const enabledFlagsYmlFile = '../../../test/resources/services_with_enabled_flags.yml';
+
+  /**
+   * Loads the enabled flags test services with the given env value for the enabled flag
+   *
+   * @param value - The value for TEST_SERVICE_ENABLED_FLAG, or undefined to leave it unset
+   * @returns the names of the loaded services
+   */
+  function loadServiceNames(value: string | undefined): string[] {
+    const original = process.env.TEST_SERVICE_ENABLED_FLAG;
+    if (value === undefined) {
+      delete process.env.TEST_SERVICE_ENABLED_FLAG;
+    } else {
+      process.env.TEST_SERVICE_ENABLED_FLAG = value;
+    }
+    try {
+      return loadServiceConfigsFromFile(cmrEndpoints.prod, enabledFlagsYmlFile).map((c) => c.name);
+    } finally {
+      if (original === undefined) {
+        delete process.env.TEST_SERVICE_ENABLED_FLAG;
+      } else {
+        process.env.TEST_SERVICE_ENABLED_FLAG = original;
+      }
+    }
+  }
+
+  it('loads services with no enabled flag or enabled: true, and skips enabled: false', function () {
+    expect(loadServiceNames('false')).to.eql(['no-enabled-flag', 'enabled-true']);
+  });
+
+  it('loads a service whose enabled flag is set to "true" from the environment', function () {
+    expect(loadServiceNames('true')).to.include('enabled-from-env');
+  });
+
+  for (const value of ['false', '0', '1', 'yes', 'TRUE', '', undefined]) {
+    it(`skips a service whose enabled flag is set to ${JSON.stringify(value)} from the environment`, function () {
+      expect(loadServiceNames(value)).to.not.include('enabled-from-env');
+    });
+  }
+
+  it('loads every service, including disabled ones, when includeDisabled is true', function () {
+    const original = process.env.TEST_SERVICE_ENABLED_FLAG;
+    process.env.TEST_SERVICE_ENABLED_FLAG = 'false';
+    try {
+      expect(loadServiceConfigsFromFile(cmrEndpoints.prod, enabledFlagsYmlFile, true).map((c) => c.name))
+        .to.eql(['no-enabled-flag', 'enabled-true', 'enabled-false', 'enabled-from-env']);
+    } finally {
+      if (original === undefined) {
+        delete process.env.TEST_SERVICE_ENABLED_FLAG;
+      } else {
+        process.env.TEST_SERVICE_ENABLED_FLAG = original;
+      }
+    }
   });
 });

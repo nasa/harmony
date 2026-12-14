@@ -60,7 +60,10 @@ export default function chooseService(
   let serviceConfig: ServiceConfig<unknown>;
 
   try {
-    // If the user provided a serviceId choose it using the UMM-S concept ID or name of the chain in services.yml
+    // If the user provided a serviceId choose it using the UMM-S concept ID or name of the chain in services.yml.
+    // An explicitly selected chain bypasses service matching entirely, including the capability
+    // checks and the service's requirements (both exists and format requirements), since the
+    // requirements only control when a chain is chosen automatically.
     if (query.serviceid) {
       if (!env.allowServiceSelection) {
         throw new RequestValidationError('Requesting a service chain using serviceId is disabled in this environment.');
