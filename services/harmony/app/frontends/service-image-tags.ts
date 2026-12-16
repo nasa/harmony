@@ -578,6 +578,10 @@ export function buildDeployerJobManifest(
             {
               name: 'deployer',
               image: env.cicdDeployerImage,
+              // Kubernetes only defaults to Always for the latest tag, so without this a node that
+              // already has another deployer image tag cached would keep running the old image after
+              // the tag is re-pushed
+              imagePullPolicy: 'Always',
               args: [service, tag, regressionTestVersion],
               env: [
                 { name: 'HARMONY_ENVIRONMENT', value: env.harmonyEnvironment },
