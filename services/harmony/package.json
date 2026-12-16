@@ -221,6 +221,9 @@
     "ts-node-dev": "^2.0.0"
   },
   "overrides": {
+    "@kubernetes/client-node": {
+      "tar-fs": "^3.1.4"
+    },
     "@tootallnate/once": "2.0.1",
     "braces": "^3.0.3",
     "cross-spawn": "7.0.5",
@@ -240,10 +243,15 @@
     "ip-address": "10.7.4",
     "joi": "^18.3.1",
     "js-yaml": "^4.3.0",
-    "jsonpath-plus": "^10.0.7",
+    "jsonpath-plus": "^11.0.1",
     "linkify-it": "^5.0.2",
-    "node-gyp": {
-      "tar": "7.5.24"
+    "markdown-it-replace-link": {
+      "dom-serializer": "^3.2.0",
+      "htmlparser2": "^12.0.0"
+    },
+    "node-gyp": "^13.2.0",
+    "prebuild-install": {
+      "tar-fs": "^2.1.6"
     },
     "semver": "^7.6.2",
     "tar": "^8.0.5",
