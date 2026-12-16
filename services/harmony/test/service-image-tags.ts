@@ -326,6 +326,7 @@ describe('buildDeployerJobManifest', function () {
     const container = podSpec.containers[0];
     expect(container.image).to.equal(
       '123456789012.dkr.ecr.us-west-2.amazonaws.com/harmonyservices/harmony-ci-cd-deployer:latest');
+    expect(container.imagePullPolicy).to.equal('Always');
     expect(container.args).to.eql(['harmony-service-example', 'foo', '1.2.3']);
     expect(container.envFrom).to.eql([
       { configMapRef: { name: 'harmony-env' } },
