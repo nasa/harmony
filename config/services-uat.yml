@@ -654,6 +654,7 @@ https://cmr.uat.earthdata.nasa.gov:
         bbox: false
         variable: true
         temporal: false
+        dimension: true
       output_formats:
         - image/png
         - image/jpeg
@@ -661,6 +662,12 @@ https://cmr.uat.earthdata.nasa.gov:
     steps:
       - image: !Env ${QUERY_CMR_IMAGE}
         is_sequential: true
+      - image: !Env ${PODAAC_L2_SUBSETTER_IMAGE}
+        operations: ['variableSubset', 'dimensionSubset']
+        conditional:
+          exists: ['variableSubset', 'dimensionSubset']
+        extra_args:
+          use_varinfo: true
       - image: !Env ${SWATH_PROJECTOR_IMAGE}
       - image: !Env ${FILTERING_IMAGE}
       - image: !Env ${NET2COG_IMAGE}
