@@ -376,9 +376,20 @@ PROMETHEUS_POD_NOT_HEALTHY_DURATION=10m
 PROMETHEUS_PENDING_POD_NOT_HEALTHY_DURATION=15m
 
 # how long the specified alert must be firing before being sent to the Alert Manager
-PROMETHEUS_POD_NOT_HEALTHY_WAIT_FOR=5m
+PROMETHEUS_POD_NOT_HEALTHY_WAIT_FOR=10m
 PROMETHEUS_NODE_NOT_READY_WAIT_FOR=10m
 PROMETHEUS_PENDING_POD_NOT_HEALTHY_WAIT_FOR=45m
+
+# Aggregate, name-agnostic problem-pod alert. This counts Pending/CrashLoopBackOff pods per
+# namespace rather than evaluating individual pod names, so pod churn (controllers deleting and
+# recreating pods with new names while scheduling) can't keep resetting the alert's timer.
+PROMETHEUS_PROBLEM_POD_COUNT_THRESHOLD=5
+PROMETHEUS_PROBLEM_POD_WAIT_FOR=10m
+
+# How long an OOMKilled container must be observed before alerting. Kept short/dedicated since
+# OOMKilled pods can clear from Prometheus before the general unhealthy-pod alert's wait-for
+# elapses.
+PROMETHEUS_OOMKILLED_WAIT_FOR=5m
 
 # Alert manager variables (irrelevant to local development).
 # To see/test whether alerts are firing locally, kubectl port-forward {prometheus-pod} 9090:9090 -n monitoring
