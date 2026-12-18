@@ -33,11 +33,11 @@ describe('testing grids', function () {
       });
 
       it('translates the UMM grid DimensionSize and passes the scaleSize parameter to the backend', function () {
-        expect(this.service.operation.scaleSize).to.eql({ x: 20, y: 30 });
+        expect(this.service.operation.scaleSize).to.eql({ x: 30, y: 30 });
       });
 
       it('translates the UMM grid DimensionSize and passes the scaleSize parameter to the backend', function () {
-        expect(this.service.operation.outputHeight).to.eql(4000);
+        expect(this.service.operation.outputHeight).to.eql(6000);
       });
 
       it('translates the UMM grid DimensionSize and passes the scaleSize parameter to the backend', function () {

@@ -16,7 +16,8 @@ export default tseslint.config(
 
   // 1. Global ignores (replaces .eslintignore)
   {
-    ignores: ['**/node_modules/**', '**/dist/**', '**/built/**', '**/coverage/**', 'db/**'],
+    // public/js/vendor holds generated bundles (see services/harmony/bin/build-codemirror-bundle)
+    ignores: ['**/node_modules/**', '**/dist/**', '**/built/**', '**/coverage/**', 'db/**', '**/public/js/vendor/**'],
   },
 
   // 2. Base TypeScript config (replaces root .eslintrc.yml)
@@ -173,7 +174,7 @@ export default tseslint.config(
 
   // 3. Test file overrides
   {
-    files: ['services/**/test/**/*.ts', 'packages/**/test/**/*.ts'],
+    files: ['services/**/test/**/*.ts', 'packages/**/test/**/*.ts', 'tools/**/test/**/*.ts'],
     rules: {
       'import-x/no-extraneous-dependencies': ['error', { devDependencies: true }],
       'n/no-unpublished-require': 'off', // "chai-as-promised" is not published

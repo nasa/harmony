@@ -13,8 +13,10 @@ import JobMessage, {
 } from '../../models/job-message';
 import {
   decrementRunningCount, deleteUserWorkForJob, deleteUserWorkForJobAndService,
-  incrementReadyAndDecrementRunningCounts, incrementReadyCount, setReadyCountToZero,
+  getCompletedWorkItemDuration, incrementReadyAndDecrementRunningCounts, incrementReadyCount,
+  setReadyCountToZero,
 } from '../../models/user-work';
+import { addCompletionToUserWorkHistory } from '../../models/user-work-history';
 import WorkItem, {
   countOfWorkItemsByStepAndJobID, getWorkItemById, getWorkItemsByJobIdAndStepIndex,
   maxSortIndexForJobService, updateWorkItemStatus, workItemCountForStep,
@@ -627,7 +629,10 @@ export async function preprocessWorkItem(
       logger.info('timing.HWIUWJI.readCatalogItems.end', { durationMs });
     }
     const resultStartTime = new Date().getTime();
-    outputItemSizes = await resultItemSizes(update, operation, logger);
+    // sizes are needed to enforce the batch size limit when the next step batches its inputs,
+    // otherwise they are informational only and not worth slow HTTP requests to obtain
+    const lookUpHttpSizes = !!(nextWorkflowStep?.hasAggregatedOutput && nextWorkflowStep.isBatched);
+    outputItemSizes = await resultItemSizes(update, operation, logger, lookUpHttpSizes);
     durationMs = new Date().getTime() - resultStartTime;
     logger.info('timing.HWIUWJI.getResultItemSize.end', { durationMs });
   } catch (e) {
@@ -698,6 +703,12 @@ export async function checkRemainingStepsForCompletion(
  * @param logger - the Logger for the request
  * @param checkCompletion - true if needs to check if the whole job has completed
  * @param thisStep - the current workflow step the work item is being processed in
+ * @param nextWorkflowStep - the workflow step after thisStep, or null if thisStep is the last
+ * step in the chain. Fetched once by the caller (inside the same transaction, which holds the
+ * lock on the job row) and threaded through to every item in the batch, rather than each item
+ * re-fetching the same row. Safe to share and mutate across items: createNextWorkItems /
+ * handleBatching already mutate and save this exact object in place, so later items in the
+ * batch see the same up-to-date state a fresh fetch would have shown them.
  */
 export async function processWorkItem(
   tx: Transaction,
@@ -707,6 +718,7 @@ export async function processWorkItem(
   logger: Logger,
   checkCompletion,
   thisStep: WorkflowStep,
+  nextWorkflowStep: WorkflowStep,
 ): Promise<void> {
   const { jobID } = job;
   let { status } = preprocessResult;
@@ -714,8 +726,6 @@ export async function processWorkItem(
   let { message } = update;
   const { workItemID, hits, results, scrollID, message_category } = update;
   const startTime = new Date().getTime();
-  let durationMs;
-  let jobSaveStartTime;
   let didCreateWorkItem = false;
   let serviceId;
 
@@ -724,23 +734,14 @@ export async function processWorkItem(
   try {
     // lock the work item so we can update it - need to do this after locking jobs table above
     // to avoid deadlocks
-    const workItem = await (await logAsyncExecutionTime(
-      getWorkItemById,
-      'HWIUWJI.getWorkItemById',
-      logger))(tx, workItemID, true);
+    const workItem = await getWorkItemById(tx, workItemID, true);
     if (!thisStep) {
-      thisStep = await (await logAsyncExecutionTime(
-        getWorkflowStepByJobIdStepIndex,
-        'HWIUWJI.getWorkflowStepByJobIdStepIndex',
-        logger))(tx, workItem.jobID, workItem.workflowStepIndex);
+      thisStep = await getWorkflowStepByJobIdStepIndex(tx, workItem.jobID, workItem.workflowStepIndex);
     }
     serviceId = workItem.serviceID;
     if (job.hasTerminalStatus() && status !== WorkItemStatus.CANCELED) {
       logger.warn(`Job was already ${job.status}.`);
-      const numRowsDeleted = await (await logAsyncExecutionTime(
-        deleteUserWorkForJob,
-        'HWIUWJI.deleteUserWorkForJob',
-        logger))(tx, jobID);
+      const numRowsDeleted = await deleteUserWorkForJob(tx, jobID);
       logger.warn(`Removed ${numRowsDeleted} from user_work table for job ${jobID}.`);
       // Note work item will stay in the running state, but the reaper will clean it up
       return;
@@ -773,14 +774,8 @@ export async function processWorkItem(
         logger.info(`Retrying failed work-item ${workItemID}`);
         workItem.retryCount += 1;
         workItem.status = WorkItemStatus.READY;
-        const workitemSaveStartTime = new Date().getTime();
         await workItem.save(tx);
-        durationMs = new Date().getTime() - workitemSaveStartTime;
-        logger.info('timing.HWIUWJI.workItem.save.end', { durationMs });
-        await (await logAsyncExecutionTime(
-          incrementReadyAndDecrementRunningCounts,
-          'HWIUWJI.incrementReadyAndDecrementRunningCounts',
-          logger))(tx, jobID, workItem.serviceID);
+        await incrementReadyAndDecrementRunningCounts(tx, jobID, workItem.serviceID);
         return;
       } else {
         logger.warn(`Retry limit of ${env.workItemRetryLimit} exceeded`);
@@ -810,15 +805,13 @@ export async function processWorkItem(
       totalItemsSize = sum(outputItemSizes) / 1024 / 1024;
     }
 
-    if (COMPLETED_WORK_ITEM_STATUSES.includes(status)) {
+    const isCompleted = COMPLETED_WORK_ITEM_STATUSES.includes(status);
+    if (isCompleted) {
       thisStep.completed_work_item_count += 1;
       await thisStep.save(tx);
     }
 
-    await (await logAsyncExecutionTime(
-      updateWorkItemStatus,
-      'HWIUWJI.updateWorkItemStatus',
-      logger))(
+    await updateWorkItemStatus(
       tx,
       workItemID,
       status,
@@ -826,10 +819,20 @@ export async function processWorkItem(
       duration,
       totalItemsSize,
       outputItemSizes);
-    await (await logAsyncExecutionTime(
-      decrementRunningCount,
-      'HWIUWJI.decrementRunningCount',
-      logger))(tx, jobID, workItem.serviceID);
+    // Only successful/warning durations go into average_duration and failed ones are tracked
+    // separately - canceled work items never have their duration recorded
+    const completedDuration = getCompletedWorkItemDuration(status, duration);
+    const numUserWorkRowsUpdated = await decrementRunningCount(
+      tx, jobID, workItem.serviceID, completedDuration);
+    // Pausing a job deletes its user_work rows (moving their totals to user_work_history), but work
+    // items that were already running keep running - so record their durations in the history
+    // directly, which is restored to the job's user_work rows when it is resumed. This is limited to
+    // paused jobs: terminal jobs are handled before reaching here, and a missing row for any other
+    // reason shouldn't have durations added.
+    if (numUserWorkRowsUpdated === 0 && completedDuration && job.status === JobStatus.PAUSED) {
+      await addCompletionToUserWorkHistory(
+        tx, jobID, workItem.serviceID, job.username, job.isAsync, completedDuration);
+    }
 
     logger.info(`Updated work item. Duration (ms) was: ${duration}`);
 
@@ -843,16 +846,8 @@ export async function processWorkItem(
     // that there are fewer items and to know when no more query-cmr jobs should be created.
     if (hits && job.numInputGranules > hits) {
       job.numInputGranules = hits;
-
-      jobSaveStartTime = new Date().getTime();
       await job.save(tx);
-      durationMs = new Date().getTime() - jobSaveStartTime;
-      logger.info('timing.HWIUWJI.job.save.end', { durationMs });
-
-      await (await logAsyncExecutionTime(
-        updateCmrWorkItemCount,
-        'HWIUWJI.updateCmrWorkItemCount',
-        logger))(tx, job);
+      await updateCmrWorkItemCount(tx, job);
     }
 
     await job.updateProgress(tx);
@@ -865,21 +860,14 @@ export async function processWorkItem(
       }
     }
 
-    const continueProcessing = await (await logAsyncExecutionTime(
-      handleFailedWorkItems, 'HWIUWJI.handleFailedWorkItems', logger)
-    )(tx, job, workItem, status, logger, message);
+    const continueProcessing = await handleFailedWorkItems(tx, job, workItem, status, logger, message);
     if (continueProcessing) {
-      const nextWorkflowStep = await (await logAsyncExecutionTime(
-        getWorkflowStepByJobIdStepIndex,
-        'HWIUWJI.getWorkflowStepByJobIdStepIndex',
-        logger))(tx, workItem.jobID, workItem.workflowStepIndex + 1);
-
       if (nextWorkflowStep && (![WorkItemStatus.FAILED, WorkItemStatus.WARNING].includes(status)
         || nextWorkflowStep?.hasAggregatedOutput)) {
-        didCreateWorkItem = await (await logAsyncExecutionTime(
+        didCreateWorkItem = await logAsyncExecutionTime(
           createNextWorkItems,
           'HWIUWJI.createNextWorkItems',
-          logger))(
+          logger,
           tx,
           thisStep,
           nextWorkflowStep,
@@ -891,20 +879,17 @@ export async function processWorkItem(
         );
         if (didCreateWorkItem) {
           // ask the scheduler to schedule the new work item
-          await (await logAsyncExecutionTime(
+          await logAsyncExecutionTime(
             makeWorkScheduleRequest,
             'HWIUWJI.makeWorkScheduleRequest',
-            logger))(nextWorkflowStep.serviceID);
+            logger, nextWorkflowStep.serviceID);
         }
       }
       if (status === WorkItemStatus.SUCCESSFUL) {
         if (hasOutput) {
           // set the scrollID for the next work item to the one we received from the update
           workItem.scrollID = scrollID;
-          await (await logAsyncExecutionTime(
-            maybeQueueQueryCmrWorkItem,
-            'HWIUWJI.maybeQueueQueryCmrWorkItem',
-            logger))(tx, workItem, logger);
+          await maybeQueueQueryCmrWorkItem(tx, workItem, logger);
         } else {
           // Failed to create the next work items when there should be work items.
           // Fail the job rather than leaving it orphaned in the running state
@@ -916,10 +901,7 @@ export async function processWorkItem(
       if (!nextWorkflowStep) {
         // Finished with the chain for this granule
         if (status == WorkItemStatus.SUCCESSFUL) {
-          await (await logAsyncExecutionTime(
-            addJobLinksForFinishedWorkItem,
-            'HWIUWJI.addJobLinksForFinishedWorkItem',
-            logger))(tx, job.jobID, catalogItems);
+          await addJobLinksForFinishedWorkItem(tx, job.jobID, catalogItems);
         }
       }
 
@@ -941,44 +923,32 @@ export async function processWorkItem(
         ) {
           // If all granules are finished mark the job as finished
           const { finalStatus, finalMessage } = await getFinalStatusAndMessageForJob(tx, job);
-          await (await logAsyncExecutionTime(
+          await logAsyncExecutionTime(
             completeJob,
             'HWIUWJI.completeJob',
-            logger))(tx, job, finalStatus, logger, finalMessage);
+            logger, tx, job, finalStatus, logger, finalMessage);
         }
       } else { // Currently only reach this condition for batched aggregation requests
 
         if (!nextWorkflowStep && job.status === JobStatus.PREVIEWING) {
           // Special case to pause the job as soon as any single granule completes when in the previewing state
-          jobSaveStartTime = new Date().getTime();
           await job.pauseAndSave(tx);
-          durationMs = new Date().getTime() - jobSaveStartTime;
-          logger.info('timing.HWIUWJI.job.pauseAndSave.end', { durationMs });
         } else {
-          jobSaveStartTime = new Date().getTime();
           await job.save(tx);
-          durationMs = new Date().getTime() - jobSaveStartTime;
-          logger.info('timing.HWIUWJI.job.save.end', { durationMs });
         }
 
       }
-
-      jobSaveStartTime = new Date().getTime();
-      await job.save(tx);
-      durationMs = new Date().getTime() - jobSaveStartTime;
-      logger.info('timing.HWIUWJI.job.save.end', { durationMs });
-
     }
   } catch (e) {
     logger.error(`Work item update failed for work item ${workItemID} and status ${status}`);
     logger.error(e);
   }
 
-  durationMs = new Date().getTime() - startTime;
-  logger.info('timing.HWIUWJI.end', { durationMs });
+  const durationMs = new Date().getTime() - startTime;
+  logger.info('timing.HWIUWJI.end', { durationMs, jobId: jobID });
   logger.info(
     `Finished handling work item update for work item id ${workItemID} for service ${serviceId} and status ${status} in ${durationMs} ms`,
-    { workItemId: workItemID, status, durationMs, serviceId },
+    { workItemId: workItemID, jobId: jobID, status, durationMs, serviceId },
   );
 }
 
@@ -997,30 +967,33 @@ export async function processWorkItems(
   items: WorkItemUpdateQueueItem[],
   logger: Logger,
 ): Promise<void> {
+  const itemBatchSize = items.length;
   try {
     const transactionStart = new Date().getTime();
+    logger.info('timing.HWIUWJI.transaction.start', { jobId: jobID, workflowStepIndex, itemBatchSize });
 
     await db.transaction(async (tx) => {
-      const { job } = await (await logAsyncExecutionTime(
-        Job.byJobID,
-        'HWIUWJI.Job.byJobID',
-        logger))(tx, jobID, false, false, true);
+      const { job } = await Job.byJobID(tx, jobID, false, false, true);
 
       if (job.hasTerminalStatus()) {
         logger.warn(`Ignoring work item updates for job ${jobID} in terminal state ${job.status}.`);
       } else {
-        const thisStep: WorkflowStep = await (await logAsyncExecutionTime(
-          getWorkflowStepByJobIdStepIndex,
-          'HWIUWJI.getWorkflowStepByJobIdStepIndex',
-          logger))(tx, jobID, workflowStepIndex);
+        const thisStep: WorkflowStep = await getWorkflowStepByJobIdStepIndex(tx, jobID, workflowStepIndex);
+
+        // Fetched once (inside this transaction, which holds the lock on the job row) and
+        // threaded through to every item in the batch, instead of each item re-fetching the
+        // same row. Safe to share and mutate across items: createNextWorkItems/handleBatching
+        // already mutate and save this exact object in place, so later items in the batch see
+        // the same up-to-date state a fresh fetch would have shown them.
+        const nextWorkflowStep: WorkflowStep = await getWorkflowStepByJobIdStepIndex(tx, jobID, workflowStepIndex + 1);
 
         const lastIndex = items.length - 1;
         for (let index = 0; index < items.length; index++) {
           const { preprocessResult, update } = items[index];
           if (index < lastIndex) {
-            await processWorkItem(tx, preprocessResult, job, update, logger, false, thisStep);
+            await processWorkItem(tx, preprocessResult, job, update, logger, false, thisStep, nextWorkflowStep);
           } else {
-            await processWorkItem(tx, preprocessResult, job, update, logger, true, thisStep);
+            await processWorkItem(tx, preprocessResult, job, update, logger, true, thisStep, nextWorkflowStep);
           }
         }
       }
@@ -1029,7 +1002,17 @@ export async function processWorkItems(
       }
     });
     const durationMs = new Date().getTime() - transactionStart;
-    logger.info('timing.HWIUWJI.transaction.end', { durationMs });
+    // itemBatchSize and msPerItem are the key numbers to watch when comparing throughput for a
+    // hot job before/after a change to this function: msPerItem should drop (or hold steady)
+    // even as itemBatchSize grows, since per-item round trips are what the job-row lock
+    // serializes on.
+    logger.info('timing.HWIUWJI.transaction.end', {
+      jobId: jobID,
+      workflowStepIndex,
+      itemBatchSize,
+      durationMs,
+      msPerItem: itemBatchSize > 0 ? Math.round(durationMs / itemBatchSize) : durationMs,
+    });
   } catch (e) {
     logger.error('Unable to acquire lock on Jobs table');
     logger.error(e);
@@ -1052,16 +1035,10 @@ async function handleGranuleValidation(
     const transactionStart = new Date().getTime();
 
     await db.transaction(async (tx) => {
-      const { job } = await (await logAsyncExecutionTime(
-        Job.byJobID,
-        'HWIUWJI.Job.byJobID',
-        logger))(tx, jobID, false, false, true);
+      const { job } = await Job.byJobID(tx, jobID, false, false, true);
 
       if (status === WorkItemStatus.FAILED) {
-        const workItem = await (await logAsyncExecutionTime(
-          getWorkItemById,
-          'HWIUWJI.getWorkItemById',
-          logger))(tx, workItemID, true);
+        const workItem = await getWorkItemById(tx, workItemID, true);
 
         logger.info(`Granule validation failed, failing work-item ${workItemID}`);
         workItem.status = WorkItemStatus.FAILED;
@@ -1073,10 +1050,7 @@ async function handleGranuleValidation(
         await completeJob(tx, job, JobStatus.FAILED, logger, message);
       } else {
         // update workflowstep operation
-        const thisWorkflowStep = await (await logAsyncExecutionTime(
-          getWorkflowStepByJobIdStepIndex,
-          'HWIUWJI.getWorkflowStepByJobIdStepIndex',
-          logger))(db, jobID, update.workflowStepIndex);
+        const thisWorkflowStep = await getWorkflowStepByJobIdStepIndex(db, jobID, update.workflowStepIndex);
         const op = JSON.parse(thisWorkflowStep.operation);
         op.extraArgs.granValidation = undefined;
         thisWorkflowStep.operation = JSON.stringify(op);
@@ -1130,10 +1104,7 @@ export async function handleBatchWorkItemUpdatesWithJobId(
     if (groups[workflowStepIndex][0].update.message_category === 'granValidation') {
       await handleGranuleValidation(jobID, groups[workflowStepIndex][0].update, logger);
     }
-    const nextWorkflowStep = await (await logAsyncExecutionTime(
-      getWorkflowStepByJobIdStepIndex,
-      'HWIUWJI.getWorkflowStepByJobIdStepIndex',
-      logger))(db, jobID, parseInt(workflowStepIndex) + 1);
+    const nextWorkflowStep = await getWorkflowStepByJobIdStepIndex(db, jobID, parseInt(workflowStepIndex) + 1);
 
     const preprocessedWorkItems: WorkItemUpdateQueueItem[] = await Promise.all(
       groups[workflowStepIndex].map(async (item: WorkItemUpdateQueueItem) => {

@@ -687,7 +687,7 @@ describe('OGC API EDR - getEdrCube', function () {
         const body = JSON.parse(this.res.text);
         expect(body).to.eql({
           code: 'harmony.UnsupportedOperation',
-          description: 'Error: the requested combination of operations: reformatting to text/plain on C1233800302-EEDTEST is unsupported',
+          description: 'Error: the requested output format text/plain is not supported for C1233800302-EEDTEST',
         });
       });
     });
@@ -1045,7 +1045,7 @@ describe('OGC API EDR - getEdrCube with a collection not configured for services
       const body = JSON.parse(this.res.text);
       expect(body).to.eql({
         code: 'harmony.UnsupportedOperation',
-        description: 'Error: the requested combination of operations: reformatting to image/png on C1243745256-EEDTEST is unsupported',
+        description: 'Error: the requested output format image/png is not supported for C1243745256-EEDTEST',
       });
     });
 

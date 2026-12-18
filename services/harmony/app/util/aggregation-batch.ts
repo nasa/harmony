@@ -1,13 +1,13 @@
 // functions used for creating batches of inputs to aggregation steps
 
-import axios from 'axios';
+import axios, { AxiosResponse } from 'axios';
 import { v4 as uuid } from 'uuid';
 import { Logger } from 'winston';
 
 import { createDecrypter, createEncrypter } from './crypto';
 import env from './env';
 import { objectStoreForProtocol } from './object-store';
-import { getCatalogItemUrls, getCatalogLinks, readCatalogItems } from './stac';
+import { getCatalogItemUrls, getItemDataFileLinks, readCatalogItems } from './stac';
 import { makeWorkScheduleRequest } from '../backends/workflow-orchestration/work-item-polling';
 import { Batch, withHighestBatchIDForJobService } from '../models/batch';
 import BatchItem, {
@@ -23,7 +23,45 @@ import WorkflowStep from '../models/workflow-steps';
 import { Transaction } from '../util/db';
 
 /**
- * Get the size in bytes of the object at the given url
+ * Whether the error is from an HTTP request that timed out
+ *
+ * @param e - the error
+ * @returns true if the error is an axios timeout error
+ */
+function isTimeoutError(e: unknown): boolean {
+  return axios.isAxiosError(e) && (e.code === 'ECONNABORTED' || e.code === 'ETIMEDOUT');
+}
+
+/**
+ * Make a HEAD request for the given url, retrying up to `objectSizeRequestTimeoutRetries`
+ * times if the request times out. Any other error is thrown immediately.
+ *
+ * @param url - the url of the object
+ * @param headers - the headers to send with the request
+ * @param logger - a Logger instance
+ * @returns the HEAD response
+ */
+async function headWithTimeoutRetries(
+  url: string, headers: Record<string, string>, logger: Logger,
+): Promise<AxiosResponse> {
+  const retries = env.objectSizeRequestTimeoutRetries;
+  const config = { headers, timeout: env.objectSizeRequestTimeoutMs };
+  for (let attempt = 1; attempt <= retries; attempt += 1) {
+    try {
+      return await axios.head(url, config);
+    } catch (e) {
+      if (!isTimeoutError(e)) {
+        throw e;
+      }
+      logger.warn(`HEAD request for ${url} timed out, retrying (retry ${attempt} of ${retries})`);
+    }
+  }
+  return axios.head(url, config);
+}
+
+/**
+ * Get the size in bytes of the object at the given url. Returns 0 if the size cannot be
+ * determined, including when an HTTP request still times out after its retries.
  *
  * @param url - the url of the object
  * @param token - the access token for the user's request
@@ -41,14 +79,18 @@ export async function sizeOfObject(url: string, token: string, logger: Logger): 
       case 's3':
         const s3 = objectStoreForProtocol('s3');
         res = await s3.headObject(url);
-        result = res.contentLength;
+        result = res.contentLength ?? 0;
         break;
 
       default:
 
         const headers = token ? { authorization: `Bearer ${token}` } : {};
-        res = await axios.head(url, { headers: headers });
-        result = parseInt(res.headers['content-length']);
+        res = await headWithTimeoutRetries(url, headers, logger);
+        result = parseInt(res.headers['content-length'], 10);
+        if (Number.isNaN(result)) {
+          logger.warn(`No Content-Length returned for ${url}`);
+          result = 0;
+        }
         break;
     }
   } catch (e) {
@@ -58,6 +100,43 @@ export async function sizeOfObject(url: string, token: string, logger: Logger): 
 
   logger.debug(`ContentLength: ${result} for ${url}`);
   return result;
+}
+
+/**
+ * Map the inputs through the given async function with at most `concurrency` calls in flight.
+ * If a call fails no further inputs are started, and once the calls already in flight have
+ * finished the first error is rethrown.
+ *
+ * @param inputs - the values to map
+ * @param concurrency - the maximum number of concurrent calls to `fn`
+ * @param fn - the async function to apply to each input (and its index)
+ * @returns the results in the same order as the inputs
+ */
+async function mapWithConcurrency<T, R>(
+  inputs: T[],
+  concurrency: number,
+  fn: (input: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array(inputs.length);
+  let next = 0;
+  let failure: { error: unknown } | undefined;
+  const worker = async (): Promise<void> => {
+    while (!failure && next < inputs.length) {
+      const index = next;
+      next += 1;
+      try {
+        results[index] = await fn(inputs[index], index);
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+  };
+  const workerCount = Math.min(concurrency, inputs.length);
+  await Promise.all(Array.from({ length: workerCount }, worker));
+  if (failure) {
+    throw failure.error;
+  }
+  return results;
 }
 
 /**
@@ -77,15 +156,28 @@ Promise<string[]> {
 }
 
 /**
- * Get the sizes of all the data items/granules returned for the WorkItem.
+ * Get the sizes of all the data items/granules returned for the WorkItem - one size per
+ * STAC item, in the same order as the items in the result catalogs (and so the same order
+ * as `outputStacItemUrls`). An item with more than one data file gets the sum of their sizes.
+ *
+ * Sizes not provided by the service are looked up from the item's data files. S3 objects
+ * are always looked up, since that is cheap. HTTP(S) URLs (e.g., the source granule URLs output
+ * by query-cmr, often behind Earthdata Login) are only looked up when `lookUpHttpSizes` is true,
+ * since those requests are slow and the sizes are only needed to enforce batch size limits.
+ * Sizes that are not looked up are reported as 0.
  *
  * @param update - information about the work item update
  * @param operation - the DataOperation for the user's request
  * @param logger - the Logger for the request
- * @returns
+ * @param lookUpHttpSizes - whether to make HEAD requests for missing sizes of HTTP(S) URLs
+ * @returns the size in bytes of each output item
  */
-export async function resultItemSizes(update: WorkItemUpdate, operation: object, logger: Logger):
-Promise<number[]> {
+export async function resultItemSizes(
+  update: WorkItemUpdate,
+  operation: object,
+  logger: Logger,
+  lookUpHttpSizes: boolean,
+): Promise<number[]> {
   let outputItemSizes = [];
   if (update.outputItemSizes?.every(s => s > 0)) {
     // if all the granules sizes were provided by the service then just use them, otherwise
@@ -97,24 +189,25 @@ Promise<number[]> {
     const decrypter = createDecrypter(env.sharedSecretKey);
     const op = new DataOperation(operation, encrypter, decrypter);
     const token = op.unencryptedAccessToken;
-    let index = 0;
-    for (const catalogUrl of update.results) {
-      const catalogItems = await readCatalogItems(catalogUrl);
-      const links = getCatalogLinks(catalogItems);
-      // eslint-disable-next-line @typescript-eslint/no-loop-func
-      const sizes = await Promise.all(links.map(async (link) => {
-        const serviceProvidedSize = update.outputItemSizes?.[index];
-        index += 1;
-        // use the value provided by the service if available
-        if (serviceProvidedSize && serviceProvidedSize > 0) {
-          return serviceProvidedSize;
-        }
+    const concurrency = env.objectSizeRequestConcurrency;
 
-        // try to get the size using a HEAD request
-        return exports.sizeOfObject(link, token, logger);
-      }));
-      outputItemSizes = outputItemSizes.concat(sizes);
-    }
+    const catalogsItems = await mapWithConcurrency(update.results, concurrency, readCatalogItems);
+    const items = catalogsItems.flat();
+    outputItemSizes = await mapWithConcurrency(items, concurrency, async (item, index) => {
+      // use the value provided by the service if available
+      const serviceProvidedSize = update.outputItemSizes?.[index];
+      if (serviceProvidedSize && serviceProvidedSize > 0) {
+        return serviceProvidedSize;
+      }
+
+      const links = getItemDataFileLinks(item)
+        .filter((link) => lookUpHttpSizes || link.toLowerCase().startsWith('s3://'));
+      let size = 0;
+      for (const link of links) {
+        size += await exports.sizeOfObject(link, token, logger);
+      }
+      return size;
+    });
   }
   return outputItemSizes.map(Math.floor);
 }

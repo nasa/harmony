@@ -1,6 +1,5 @@
 import { exec } from 'child_process';
 import * as path from 'path';
-import util from 'util';
 
 import * as k8s from '@kubernetes/client-node';
 import { Response, NextFunction } from 'express';
@@ -10,7 +9,7 @@ import { Conjunction, listToText, truncateString } from '@harmony/util/string';
 
 import HarmonyRequest from '../models/harmony-request';
 import ServiceDeployment, { setStatusMessage, getDeploymentById, getDeployments, ServiceDeploymentStatus } from '../models/service-deployment';
-import { ECR } from '../util/container-registry';
+import { ECR, isImageReachable } from '../util/container-registry';
 import { hasCookieSecret } from '../util/cookie-secret';
 import db from '../util/db';
 import { getEdlGroupInformation, validateUserIsInCoreGroup } from '../util/edl-api';
@@ -19,9 +18,6 @@ import { keysToLowerCase } from '../util/object';
 import { objectStoreForProtocol } from '../util/object-store';
 import { getRequestRoot } from '../util/url';
 
-
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-export const asyncExec = util.promisify(require('child_process').exec);
 
 /**
  * Compute the map of services to tags. Harmony core services are excluded.
@@ -99,7 +95,8 @@ async function validateTaggedImageIsReachable(
   const { tag } = req.body;
   const envVarName = service.toUpperCase().replaceAll('-', '_') + '_IMAGE';
   const existingName = process.env[envVarName];
-  const updatedName = existingName.replace(/:.*?$/, `:${tag}`);
+  // Only replace a colon after the last slash, since an earlier one is a registry port
+  const updatedName = existingName.replace(/:[^:/]*$/, `:${tag}`);
 
   const nameComponents = ecrImageNameToComponents(existingName);
   let isReachable = true;
@@ -119,15 +116,8 @@ async function validateTaggedImageIsReachable(
       isReachable = false;
     }
   } else {
-    // use the docker ClI to check
-    try {
-      const { err } = await exports.asyncExec(`docker manifest inspect ${updatedName}`);
-      if (err && err.code != 0) {
-        isReachable = false;
-      }
-    } catch (e) {
-      isReachable = false;
-    }
+    // use the registry's HTTP API to check
+    isReachable = await isImageReachable(updatedName);
   }
   if (!isReachable) {
     res.statusCode = 404;
@@ -341,7 +331,7 @@ async function validateRequestParams(
   req: HarmonyRequest, res: Response,
 ): Promise<boolean> {
   const requestedParams = Object.keys(req.body);
-  const allowedParams = ['tag', 'regression_test_version'];
+  const allowedParams = ['tag'];
   const invalidParams = [];
   requestedParams.forEach((param, index) => {
     if (!allowedParams.includes(param)) {
@@ -561,13 +551,37 @@ export function buildDeployerJobManifest(
       backoffLimit: 0,
       ttlSecondsAfterFinished: 60,
       template: {
+        metadata: {
+          annotations: {
+            // Keep the cluster autoscaler from draining the node out from under the deploy
+            'cluster-autoscaler.kubernetes.io/safe-to-evict': 'false',
+          },
+        },
         spec: {
           restartPolicy: 'Never',
           serviceAccountName: 'harmony-deployer',
+          // Avoid spot nodes, which can be interrupted mid-deploy
+          affinity: {
+            nodeAffinity: {
+              requiredDuringSchedulingIgnoredDuringExecution: {
+                nodeSelectorTerms: [{
+                  matchExpressions: [{
+                    key: 'eks.amazonaws.com/capacityType',
+                    operator: 'In',
+                    values: ['ON_DEMAND'],
+                  }],
+                }],
+              },
+            },
+          },
           containers: [
             {
               name: 'deployer',
               image: env.cicdDeployerImage,
+              // Kubernetes only defaults to Always for the latest tag, so without this a node that
+              // already has another deployer image tag cached would keep running the old image after
+              // the tag is re-pushed
+              imagePullPolicy: 'Always',
               args: [service, tag, regressionTestVersion],
               env: [
                 { name: 'HARMONY_ENVIRONMENT', value: env.harmonyEnvironment },
@@ -762,8 +776,8 @@ export async function updateServiceImageTag(
   }
 
   const { service } = req.params;
-  const { tag, regression_test_version } = req.body;
-  const regressionTestVersion = regression_test_version ? regression_test_version : 'latest';
+  const { tag } = req.body;
+  const regressionTestVersion = 'latest';
 
   const deployment = new ServiceDeployment({
     deployment_id: deploymentId,

@@ -2,6 +2,98 @@
 Any changes to the environment variables will be documented in this file in chronological
 order with the most recent changes first.
 
+## 2026-12-01
+### Added
+- CMR_TIMEOUT_MS - shared (packages/util): the number of milliseconds to wait for a CMR call,
+  including reading the response body, before failing it (default 300000). Previously CMR calls had
+  no timeout, so a CMR call that never completed left the request hanging. Also applies to the
+  query-cmr service's granule searches.
+- EDL_TIMEOUT_MS - harmony: the number of milliseconds to wait for an Earthdata Login call before
+  failing it (default 90000). Previously Earthdata Login calls had no timeout.
+
+## 2026-11-16
+### Added
+- USER_WORK_UPDATER_BATCH_SIZE - cron service: the number of jobs the user work updater looks up
+  and processes at a time (default 100). Each job is still recalculated in its own transaction.
+- USER_WORK_UPDATER_RECHECK_MINUTES - cron service: the user work updater skips jobs whose counts
+  it recalculated within this many minutes (default 15), so jobs that are just waiting to be worked
+  aren't recalculated every run. 0 recalculates them every run.
+
+## 2026-11-10
+### Changed
+- EXAMPLE_SERVICES - harmony: now defaults to `false` (was `true`), and the example HTTP backend
+  under `/example` is only mounted when it is exactly `true` (previously anything other than
+  `false` mounted it). The example backend and the `harmony/example` service are test-only; the
+  harmony tests turn it on.
+
+## 2026-10-28
+### Changed
+- REAPABLE_WORK_AGE_MINUTES - moved from `services/cron-service/env-defaults` to the shared
+  `packages/util/env-defaults` (default unchanged, 20160), because the admin dashboard (harmony)
+  now uses it to warn when the jobs listed by work item status may be missing reaped work items.
+
+## 2026-10-27
+### Added
+- WORK_ITEMS_STATS_MINUTE_RETENTION_DAYS - (shared, `packages/util/env-defaults`) how many days of
+  per-minute rows the admin dashboard stats tables keep (default 14). The cron service deletes older
+  ones, and the dashboard reads the hourly rollups for ranges starting earlier than this. The
+  legacy `GET /admin/dashboard` JSON response does the same for its windows.
+- WORK_ITEMS_STATS_HOURLY_RETENTION_DAYS - cron service: how many days of hourly rollup rows the
+  admin dashboard stats tables keep (default 400).
+- WORK_ITEMS_STATS_PRUNE_HOURS_PER_RUN - cron service: the maximum number of hours of expired rows
+  deleted from each dashboard stats table per run of the work items stats cron, one hour per
+  statement (default 6), so a large backlog is deleted gradually.
+- DASHBOARD_CACHE_TTL_MS - harmony: how long admin dashboard API responses are cached in memory
+  (default 30000). 0 disables the cache.
+- DASHBOARD_QUERY_TIMEOUT_MS - harmony: the Postgres statement timeout for admin dashboard API
+  queries (default 15000).
+- USER_WORK_DURATION_SEED_LOOKBACK_DAYS - (shared, `packages/util/env-defaults`) how many days of a
+  user's `user_work_history` to average when seeding the `average_duration` of a new or resumed
+  job's `user_work` rows for a service, so duration based fair queueing can classify the job before
+  any of its own work items complete (default 7, 0 disables seeding). Only the user's 100 most
+  recent jobs for the service are averaged. Has no effect on slot based fair queueing.
+- USER_WORK_HISTORY_REAPER_CRON - cron service schedule for deleting old `user_work_history` rows
+  (default hourly).
+- USER_WORK_HISTORY_RETENTION_DAYS - `user_work_history` rows for finished jobs last written more
+  than this many days ago are deleted from Postgres (default 30). They remain in Iceberg. Should be
+  at least USER_WORK_DURATION_SEED_LOOKBACK_DAYS.
+- USER_WORK_HISTORY_REAPER_BATCH_SIZE - the maximum number of `user_work_history` rows the reaper
+  deletes per statement (default 5000).
+
+## 2026-10-26
+### Added
+- `HARMONY_VARIABLE_FAN_OUT_*` default variables added to support image and queues.
+- `HARMONY_VARIABLE_FAN_OUT_ENABLED` Added as a control to allow bypassing of the fan
+   out service when running local Harmony-In-A-Box.  If you are not actively
+   developing the fan out service you probably don't want to run fan out or you
+   will have to download a file for every variable processed.
+
+## 2026-10-23
+### Added
+- ENABLE_DURATION_BASED_FAIR_QUEUEING - work-scheduler feature toggle (default false). When false,
+  fair queueing is slot based (users ranked by number of running work items, no fast lane reserve)
+  and SLOW_WORK_THRESHOLD_MS and FAST_LANE_RESERVE_FRACTION are ignored. When true, users are ranked
+  by the expected runtime of their running work and the fast lane reserve is enforced. See
+  `docs/fair-queueing.md`.
+
+## 2026-10-22
+### Changed
+- QUEUE_LONG_POLLING_WAIT_TIME_SEC - lowered default from 20 to 3. A FIFO queue's internal
+  partitioning (used here because each work item is sent with its own unique MessageGroupId) means
+  an open long poll can miss a message that becomes visible on a different partition mid-wait,
+  forcing a wait of up to the full timeout before the next poll picks it up. Lowering the wait
+  shrinks that worst case, at the cost of more frequent ReceiveMessage calls while a queue is
+  starved - still well under SQS FIFO's 300 req/sec per-queue cap at observed pod counts.
+
+## 2026-10-21
+### Added
+- SLOW_WORK_THRESHOLD_MS - average work item duration (in ms), per job and service, above which a
+  job and service's work items are classified as "slow" for fair queueing's fast lane reserve.
+  Only used when ENABLE_DURATION_BASED_FAIR_QUEUEING is true.
+- FAST_LANE_RESERVE_FRACTION - fraction of a service's running pod count reserved for "fast" work
+  (default 0.3). Slow work is only blocked once running slow work items occupy the remaining
+  capacity. Only used when ENABLE_DURATION_BASED_FAIR_QUEUEING is true. See `docs/fair-queueing.md`.
+
 ## 2026-10-15
 ### Added
 - ANALYTICS_UPDATE_PAGE_SIZE - the number of rows read from Postgres at a time while building each batch

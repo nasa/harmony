@@ -1,12 +1,18 @@
+import * as fs from 'fs';
+import * as path from 'path';
+
+import * as dotenv from 'dotenv';
 import { SinonStub, stub } from 'sinon';
 import { Logger } from 'winston';
 
+import { parseBoolean } from '@harmony/util/string';
+
 import { MemoryQueue } from './memory-queue';
+import {
+  durationBasedPolicy, FairQueueingPolicy, getFairQueueingPolicy, SchedulingContext,
+} from '../../app/backends/workflow-orchestration/fair-queueing-policy';
 import * as util from '../../app/backends/workflow-orchestration/util';
-import { WorkItemData } from '../../app/backends/workflow-orchestration/work-item-polling';
-import { getNextJobIdForUsernameAndService, getNextUsernameForWork, incrementRunningAndDecrementReadyCounts, recalculateCounts } from '../../app/models/user-work';
-import { getNextWorkItem } from '../../app/models/work-item';
-import db from '../../app/util/db';
+import { getWorkItemsFromDatabase, WorkItemData } from '../../app/backends/workflow-orchestration/work-item-polling';
 import logger from '../../app/util/log';
 import { WorkItemQueueType } from '../../app/util/queue/queue';
 import * as qf from '../../app/util/queue/queue-factory';
@@ -14,45 +20,74 @@ import * as qf from '../../app/util/queue/queue-factory';
 let serviceQueues;
 let typeQueues;
 
+// These test-only simulation functions stand in for the real work-scheduler (which has no pod
+// running in unit tests), so by default they use the fair queueing policy and settings the
+// work-scheduler ships with. They're read from its env-defaults file rather than its env module
+// so harmony doesn't depend on work-scheduler code, and so local .env overrides don't apply.
+const workSchedulerDefaults = dotenv.parse(
+  fs.readFileSync(path.resolve(__dirname, '../../../work-scheduler/env-defaults')));
+const DEFAULT_TEST_POLICY: FairQueueingPolicy = getFairQueueingPolicy(
+  workSchedulerDefaults.FAIR_QUEUEING_POLICY, parseBoolean(workSchedulerDefaults.ENABLE_DURATION_BASED_FAIR_QUEUEING));
+// The service pod count is only used by the policies with a fast lane reserve. With
+// fair-share-fast-lane, a job with no measured duration may only run 2 work items plus a share of
+// half the slow work capacity, so a single pod would leave tests that take several of a new job's
+// work items at once with nothing.
+const DEFAULT_TEST_SCHEDULING_CONTEXT: Omit<SchedulingContext, 'logger'> = {
+  servicePodCount: 10,
+  slowWorkThresholdMs: Number(workSchedulerDefaults.SLOW_WORK_THRESHOLD_MS),
+  fastLaneReserveFraction: Number(workSchedulerDefaults.FAST_LANE_RESERVE_FRACTION),
+};
+
+// The fair queueing policy getWorkFromDatabase reverts to (see setTestDefaultFairQueueingPolicy)
+let defaultPolicy = DEFAULT_TEST_POLICY;
+// The fair queueing policy and settings used by getWorkFromDatabase
+let testPolicy = DEFAULT_TEST_POLICY;
+let testSchedulingContext = DEFAULT_TEST_SCHEDULING_CONTEXT;
+
 /**
- * Get a work item from the database for the given service ID.
+ * Sets the fair queueing policy getWorkFromDatabase uses, and reverts to when
+ * setTestDurationBasedFairQueueing is called with no argument, for tests of a particular policy.
+ *
+ * @param policy - the policy, or undefined for the work-scheduler's default
+ */
+export function setTestDefaultFairQueueingPolicy(policy: FairQueueingPolicy = DEFAULT_TEST_POLICY): void {
+  defaultPolicy = policy;
+  testPolicy = policy;
+  testSchedulingContext = DEFAULT_TEST_SCHEDULING_CONTEXT;
+}
+
+/**
+ * Enables duration based fair queueing for getWorkFromDatabase in tests, simulating the given
+ * service pod count ("capacity") since there is no real k8s cluster to query, so tests can
+ * exercise the fast lane reserve behavior. Reverts to the default fair queueing (the
+ * work-scheduler's, unless setTestDefaultFairQueueingPolicy chose another) when called with no
+ * argument.
+ *
+ * @param servicePodCount - the service pod count to simulate, or undefined to use the default
+ * fair queueing
+ */
+export function setTestDurationBasedFairQueueing(servicePodCount?: number): void {
+  if (servicePodCount === undefined) {
+    testPolicy = defaultPolicy;
+    testSchedulingContext = DEFAULT_TEST_SCHEDULING_CONTEXT;
+  } else {
+    testPolicy = durationBasedPolicy;
+    testSchedulingContext = { ...DEFAULT_TEST_SCHEDULING_CONTEXT, servicePodCount };
+  }
+}
+
+/**
+ * Get a work item from the database for the given service ID, using the real production
+ * selection algorithm (getWorkItemsFromDatabase) with a batch size of 1, so tests exercise
+ * exactly the same fair-queueing logic as the real work-scheduler.
  *
  * @param serviceID - the id of the service to get work for
  * @param reqLogger - a logger instance
  * @returns A work item from the database for the given service ID
  */
 export async function getWorkFromDatabase(serviceID: string, reqLogger: Logger): Promise<WorkItemData | null> {
-  let result: WorkItemData | null = null;
-  try {
-    await db.transaction(async (tx) => {
-      const username = await getNextUsernameForWork(tx, serviceID as string);
-      if (username) {
-        const jobID = await getNextJobIdForUsernameAndService(tx, serviceID as string, username);
-        if (jobID) {
-          const workItem = await getNextWorkItem(tx, serviceID as string, jobID);
-          if (workItem) {
-            await incrementRunningAndDecrementReadyCounts(tx, jobID, serviceID as string);
-
-            if (workItem && util.QUERY_CMR_SERVICE_REGEX.test(workItem.serviceID)) {
-              const childLogger = reqLogger.child({ workItemId: workItem.id });
-              const maxCmrGranules = await util.calculateQueryCmrLimit(tx, workItem, childLogger);
-              reqLogger.debug(`Found work item ${workItem.id} for service ${serviceID} with max CMR granules ${maxCmrGranules}`);
-              result = { workItem, maxCmrGranules };
-            } else {
-              result = { workItem };
-            }
-          } else {
-            reqLogger.warn(`user_work is out of sync for user ${username} and job ${jobID}, could not find ready work item`);
-            reqLogger.warn(`recalculating ready and running counts for job ${jobID}`);
-            await recalculateCounts(tx, jobID);
-          }
-        }
-      }
-    });
-  } catch (err) {
-    reqLogger.error(`Error getting work from database: ${err.message}`);
-  }
-  return result;
+  const workItems = await getWorkItemsFromDatabase(serviceID, reqLogger, 1, testPolicy, testSchedulingContext);
+  return workItems[0] ?? null;
 }
 
 /**

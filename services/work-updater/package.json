@@ -21,7 +21,7 @@
     "better-audit": "better-npm-audit audit -l moderate -p"
   },
   "engines": {
-    "node": "^22.23.0",
+    "node": "^22.23.4",
     "npm": ">=10"
   },
   "author": "NASA EOSDIS Harmony team",
@@ -58,7 +58,7 @@
     "ajv": "^8.8.0",
     "ajv-formats": "^3.0.1",
     "ajv-formats-draft2019": "^1.6.1",
-    "axios": "^1.20.0",
+    "axios": "^1.21.0",
     "axios-retry": "^4.5.0",
     "class-validator": "^0.14.0",
     "date-fns": "^4.1.0",
@@ -107,8 +107,9 @@
     "typescript": "^5.7.2"
   },
   "overrides": {
-    "semver": "^7.6.2",
+    "semver": "^7.8.6",
     "braces": "^3.0.3",
+    "follow-redirects": "^1.16.2",
     "form-data": "^4.0.6",
     "js-yaml": "^4.3.0",
     "fast-xml-parser": "5.5.12",
