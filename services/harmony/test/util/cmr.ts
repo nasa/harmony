@@ -246,3 +246,16 @@ describe('util/cmr', function () {
   });
 
 });
+
+describe('cmrUmmSearchPath', function () {
+  it('returns the UMM JSON search path for each concept route with its version from CMR_UMM_VERSIONS', function () {
+    expect(Object.fromEntries(Object.keys(cmr.CMR_UMM_VERSIONS).map((route: cmr.CmrUmmConceptRoute) => [route, cmr.cmrUmmSearchPath(route)]))).to.eql({
+      collections: '/search/collections.umm_json_v1_17_3',
+      granules: '/search/granules.umm_json',
+      grids: '/search/grids.umm_json_v0_0_1',
+      services: '/search/services.umm_json_v1_5_4',
+      variables: '/search/variables.umm_json_v1_9_0',
+      visualizations: '/search/visualizations.umm_json_v1_2_0',
+    });
+  });
+});

@@ -88,8 +88,16 @@ TABLE_NAMES=(
   "users_labels"
   "work_items"
   "workflow_steps"
+  "user_work_history"
 )
 
+# Every table is created as Iceberg format v3 ("format-version" in its properties), which is
+# what lets a column added later have an initial-default: the value rows written before the
+# column existed read for it. The cron service's analytics job adds new Postgres columns with
+# the value Postgres gave its existing rows as the default (see addMissingIcebergColumns in
+# services/cron-service/app/cronjobs/update-analytics.ts), which on a v2 table would leave
+# those rows NULL instead. This only applies to newly created tables - existing ones are
+# skipped below and keep whatever format version they were created with.
 TABLE_SCHEMAS=(
 "$(cat <<'EOF'
 {
@@ -106,7 +114,8 @@ TABLE_SCHEMAS=(
         {"name": "created_at", "type": "timestamptz"},
         {"name": "updated_at", "type": "timestamptz"}
       ]
-    }
+    },
+    "properties": {"format-version": "3"}
   }
 }
 EOF
@@ -123,7 +132,8 @@ EOF
         {"name": "created_at", "type": "timestamptz"},
         {"name": "updated_at", "type": "timestamptz"}
       ]
-    }
+    },
+    "properties": {"format-version": "3"}
   }
 }
 EOF
@@ -154,7 +164,8 @@ EOF
           "name": "updated_at_month"
         }
       ]
-    }
+    },
+    "properties": {"format-version": "3"}
   }
 }
 EOF
@@ -182,7 +193,8 @@ EOF
           "name": "updated_at_month"
         }
       ]
-    }
+    },
+    "properties": {"format-version": "3"}
   }
 }
 EOF
@@ -211,7 +223,8 @@ EOF
         {"id": 17, "name": "service_name", "type": "string"},
         {"id": 18, "name": "provider_id", "type": "string"},
         {"id": 19, "name": "original_data_size", "type": "double"},
-        {"id": 20, "name": "output_data_size", "type": "double"}
+        {"id": 20, "name": "output_data_size", "type": "double"},
+        {"id": 21, "name": "request_checksum", "type": "string"}
       ]
     },
     "partitionSpec": {
@@ -222,7 +235,8 @@ EOF
           "name": "updated_at_month"
         }
       ]
-    }
+    },
+    "properties": {"format-version": "3"}
   }
 }
 EOF
@@ -247,7 +261,8 @@ EOF
           "name": "updated_at_month"
         }
       ]
-    }
+    },
+    "properties": {"format-version": "3"}
   }
 }
 EOF
@@ -262,7 +277,8 @@ EOF
         {"name": "created_at", "type": "timestamptz"},
         {"name": "updated_at", "type": "timestamptz"}
       ]
-    }
+    },
+    "properties": {"format-version": "3"}
   }
 }
 EOF
@@ -283,7 +299,8 @@ EOF
         {"name": "updated_at", "type": "timestamptz"},
         {"name": "regression_test_version", "type": "string"}
       ]
-    }
+    },
+    "properties": {"format-version": "3"}
   }
 }
 EOF
@@ -299,7 +316,8 @@ EOF
         {"name": "created_at", "type": "timestamptz"},
         {"name": "updated_at", "type": "timestamptz"}
       ]
-    }
+    },
+    "properties": {"format-version": "3"}
   }
 }
 EOF
@@ -335,7 +353,8 @@ EOF
           "name": "updated_at_month"
         }
       ]
-    }
+    },
+    "properties": {"format-version": "3"}
   }
 }
 EOF
@@ -372,40 +391,148 @@ EOF
           "name": "updated_at_month"
         }
       ]
-    }
+    },
+    "properties": {"format-version": "3"}
+  }
+}
+EOF
+)"
+"$(cat <<'EOF'
+{
+  "iceberg": {
+    "schema": {
+      "fields": [
+        {"name": "id", "type": "long"},
+        {"name": "job_id", "type": "string"},
+        {"name": "service_id", "type": "string"},
+        {"name": "username", "type": "string"},
+        {"name": "is_async", "type": "boolean"},
+        {"name": "completed_count", "type": "int"},
+        {"name": "sum_duration_ms", "type": "long"},
+        {"name": "failed_count", "type": "int"},
+        {"name": "failed_sum_duration_ms", "type": "long"},
+        {"name": "first_worked_at", "type": "timestamptz"},
+        {"name": "retired_at", "type": "timestamptz"},
+        {"name": "created_at", "type": "timestamptz"},
+        {"name": "updated_at", "type": "timestamptz"}
+      ]
+    },
+    "properties": {"format-version": "3"}
   }
 }
 EOF
 )"
 )
 
-# Iterate and Create Tables
+create_table() {
+  local table_name="$1"
+  local schema_json="$2"
+  local error_msg
+  local max_attempts=3
+  local attempt=1
+
+  echo "Creating table: ${table_name}..."
+
+  while true; do
+    if error_msg=$(aws "${AWS_FLAGS[@]}" s3tables create-table \
+      --table-bucket-arn "$BUCKET_ARN" \
+      --namespace "$NAMESPACE" \
+      --name "$table_name" \
+      --format "ICEBERG" \
+      --metadata "$schema_json" 2>&1 >/dev/null); then
+      echo "Table '${table_name}' created successfully."
+      break
+    elif [[ "$error_msg" =~ "ConflictException" || "$error_msg" =~ "already exists" ]]; then
+      # A ConflictException can also mean a conflicting concurrent write (more likely now that
+      # the tables are created in parallel), so confirm the table exists before skipping it
+      if aws "${AWS_FLAGS[@]}" s3tables get-table \
+        --table-bucket-arn "$BUCKET_ARN" \
+        --namespace "$NAMESPACE" \
+        --name "$table_name" >/dev/null 2>&1; then
+        echo "Table '${table_name}' already exists, skipping."
+        break
+      fi
+    fi
+
+    if [ "$attempt" -ge "$max_attempts" ] || [[ ! "$error_msg" =~ "ConflictException" && ! "$error_msg" =~ "already exists" ]]; then
+      echo "Error creating table '${table_name}':"
+      echo "$error_msg"
+      return 1
+    fi
+
+    echo "Conflict creating table '${table_name}' but the table does not exist, retrying..."
+    attempt=$((attempt + 1))
+    sleep 1
+  done
+
+  echo "----------------------------------------"
+}
+
+# Ministack drops the partition spec and stores every timestamptz column as a string for tables
+# created with `s3tables create-table --metadata` (AWS keeps both), so for ministack create them
+# through its Iceberg REST endpoint with DuckDB instead, from the same schemas. That needs the cron
+# service's dependencies; without them, fall back to the aws CLI rather than fail bootstrapping.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -n "$AWS_ENDPOINT_FLAG" ]; then
+  if command -v node >/dev/null 2>&1 \
+    && [ -d "${SCRIPT_DIR}/../services/cron-service/node_modules/@duckdb/node-api" ]; then
+    SCHEMA_DIR=$(mktemp -d)
+    trap 'rm -rf "$SCHEMA_DIR"' EXIT
+    INDEX=0
+    while [ "$INDEX" -lt "${#TABLE_NAMES[@]}" ]; do
+      printf '%s' "${TABLE_SCHEMAS[$INDEX]}" > "${SCHEMA_DIR}/${TABLE_NAMES[$INDEX]}.json"
+      INDEX=$((INDEX + 1))
+    done
+    if ! node "${SCRIPT_DIR}/create-ministack-iceberg-tables.mjs" "${AWS_ENDPOINT_FLAG#--endpoint-url=}" \
+      "$AWS_REGION" "$BUCKET_ARN" "$SCHEMA_DIR" "${TABLE_NAMES[@]}" >&2; then
+      exit 1
+    fi
+    # Sole stdout output: callers capture this via `arn=$(./bin/create-iceberg-tables)`.
+    echo "$BUCKET_ARN"
+    exit 0
+  fi
+  echo "Warning: node or services/cron-service/node_modules not found, creating the ministack tables" \
+    "with the aws CLI. Their timestamp columns will be strings and they won't be partitioned;" \
+    "run npm install in services/cron-service and recreate them to fix this." >&2
+fi
+
+# Create the tables in parallel, since each aws call is slow. Each table's output is captured
+# and then printed in table order, as if they had been created one at a time.
+LOG_DIR=$(mktemp -d)
+trap 'rm -rf "$LOG_DIR"' EXIT
+
+PIDS=()
 INDEX=0
 while [ "$INDEX" -lt "${#TABLE_NAMES[@]}" ]; do
-  TABLE_NAME="${TABLE_NAMES[$INDEX]}"
-  SCHEMA_JSON="${TABLE_SCHEMAS[$INDEX]}"
-
-  echo "Creating table: ${TABLE_NAME}..." >&2
-
-  if ERROR_MSG=$(aws "${AWS_FLAGS[@]}" s3tables create-table \
-    --table-bucket-arn "$BUCKET_ARN" \
-    --namespace "$NAMESPACE" \
-    --name "$TABLE_NAME" \
-    --format "ICEBERG" \
-    --metadata "$SCHEMA_JSON" 2>&1 >/dev/null); then
-    echo "Table '${TABLE_NAME}' created successfully." >&2
-  elif [[ "$ERROR_MSG" =~ "ConflictException" || "$ERROR_MSG" =~ "already exists" ]]; then
-    echo "Table '${TABLE_NAME}' already exists, skipping." >&2
-  else
-    echo "Error creating table '${TABLE_NAME}':" >&2
-    echo "$ERROR_MSG" >&2
-    exit 1
-  fi
-
-  echo "----------------------------------------" >&2
-
+  create_table "${TABLE_NAMES[$INDEX]}" "${TABLE_SCHEMAS[$INDEX]}" > "${LOG_DIR}/${INDEX}.log" 2>&1 &
+  PIDS+=($!)
   INDEX=$((INDEX + 1))
 done
+
+STATUSES=()
+INDEX=0
+while [ "$INDEX" -lt "${#PIDS[@]}" ]; do
+  if wait "${PIDS[$INDEX]}"; then
+    STATUSES+=(0)
+  else
+    STATUSES+=(1)
+  fi
+  INDEX=$((INDEX + 1))
+done
+
+FAILED=0
+INDEX=0
+while [ "$INDEX" -lt "${#TABLE_NAMES[@]}" ]; do
+  cat "${LOG_DIR}/${INDEX}.log" >&2
+  if [ "${STATUSES[$INDEX]}" -ne 0 ]; then
+    FAILED=1
+  fi
+  INDEX=$((INDEX + 1))
+done
+
+if [ "$FAILED" -ne 0 ]; then
+  exit 1
+fi
 
 # Sole stdout output: callers capture this via `arn=$(./bin/create-iceberg-tables)`.
 echo "$BUCKET_ARN"

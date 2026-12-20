@@ -32,7 +32,7 @@
     "Cumulus"
   ],
   "engines": {
-    "node": "^22.23.0",
+    "node": "^22.23.4",
     "npm": ">=10"
   },
   "nyc": {
@@ -80,6 +80,7 @@
     "@aws-sdk/s3-request-presigner": "^3.972.0",
     "@aws-sdk/util-format-url": "^3.972.0",
     "@harmony/util": "file:../../packages/util",
+    "@kubernetes/client-node": "^1.4.0",
     "@linzjs/geojson": "^7.1.0",
     "@mapbox/geojson-rewind": "^0.5.2",
     "@smithy/hash-node": "^4.2.8",
@@ -103,7 +104,7 @@
     "ajv": "^8.12.0",
     "ajv-formats": "^3.0.1",
     "ajv-formats-draft2019": "^1.6.1",
-    "axios": "^1.20.0",
+    "axios": "^1.21.0",
     "body-parser": "^1.19.0",
     "class-validator": "^0.14.0",
     "cookie-parser": "^1.4.5",
@@ -129,7 +130,7 @@
     "lodash": "^4.17.21",
     "logform": "^2.4.0",
     "lru-cache": "^11.0.2",
-    "markdown-it": "^14.2.0",
+    "markdown-it": "^14.3.3",
     "markdown-it-anchor": "^9.2.0",
     "markdown-it-copy": "^1.2.0",
     "markdown-it-for-inline": "^2.0.1",
@@ -148,7 +149,7 @@
     "pg": "^8.7.3",
     "pg-native": "^3.0.1",
     "proj4": "^2.20.4",
-    "qs": "^6.16.0",
+    "qs": "^6.16.1",
     "serve-favicon": "^2.5.0",
     "shpjs": ">=4.0.4 <5.0.0",
     "simple-oauth2": "^5.1.0",
@@ -220,27 +221,41 @@
     "ts-node-dev": "^2.0.0"
   },
   "overrides": {
+    "@kubernetes/client-node": {
+      "tar-fs": "^3.1.4"
+    },
+    "@tootallnate/once": "2.0.1",
     "braces": "^3.0.3",
     "cross-spawn": "7.0.5",
     "diff": "^5.2.2",
     "express": {
-      "qs": "^6.16.0"
+      "qs": "^6.16.1"
     },
     "body-parser": {
-      "qs": "^6.16.0"
+      "qs": "^6.16.1"
     },
     "fast-json-patch": "3.1.1",
-    "fast-uri": "3.1.7",
+    "fast-uri": "3.1.9",
     "fast-xml-parser": "5.5.12",
+    "follow-redirects": "^1.16.2",
     "form-data": "^4.0.6",
-    "ip-address": "10.5.1",
-    "joi": "^18.2.9",
+    "http-cache-semantics": "^4.3.0",
+    "ip-address": "10.7.4",
+    "joi": "^18.3.1",
     "js-yaml": "^4.3.0",
-    "jsonpath-plus": "^10.0.7",
+    "jsonpath-plus": "^11.0.1",
     "linkify-it": "^5.0.2",
-    "semver": "^7.6.2",
-    "tar": "^7.5.21",
+    "markdown-it-replace-link": {
+      "dom-serializer": "^3.2.0",
+      "htmlparser2": "^12.0.0"
+    },
+    "node-gyp": "^13.2.0",
+    "prebuild-install": {
+      "tar-fs": "^2.1.6"
+    },
+    "semver": "^7.8.6",
+    "tar": "^8.0.5",
     "trim-newlines": "4.0.1",
-    "ws": "^8.21.0"
+    "ws": "^8.23.0"
   }
 }

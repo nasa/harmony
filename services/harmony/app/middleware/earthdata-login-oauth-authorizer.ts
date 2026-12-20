@@ -28,6 +28,8 @@ export const oauthOptions: ModuleOptions = {
   options: {
     credentialsEncodingMode: 'loose',
   },
+  // applies to the token requests made by simple-oauth2 (getToken, refresh)
+  http: { timeout: env.edlTimeoutMs },
 };
 
 // Earthdata Login (OAuth2) tokens have the following structure:
@@ -136,6 +138,7 @@ async function validateUserToken(token: Token): Promise<void> {
         username: env.oauthUid,
         password: oauthOptions.client.secret,
       },
+      timeout: env.edlTimeoutMs,
     },
   );
 }

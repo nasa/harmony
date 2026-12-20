@@ -5,3 +5,23 @@ ignore:
     - '*':
         reason: '@xmldom/xmldom is locked below 0.9.0 because that version causes issues with the shapefile conversion middleware (see lockedDependenciesComments in package.json). HARMONY-2437.'
         expires: 2027-03-04T00:00:00.000Z
+  SNYK-JS-KNEX-23786814:
+    - '*':
+        reason: 'No fixed version of knex is available. Vulnerability is in the Oracle dialect refreshMaterializedView(), which Harmony does not use.'
+        expires: 2027-03-16T00:00:00.000Z
+  SNYK-JS-KNEX-23786817:
+    - '*':
+        reason: 'No fixed version of knex is available. Vulnerability is in the MSSQL dialect schema compiler, which Harmony does not use.'
+        expires: 2027-03-16T00:00:00.000Z
+  SNYK-JS-KNEX-23786820:
+    - '*':
+        reason: 'No fixed version of knex is available. Vulnerability is in the schema builder enu() with untrusted enum values; Harmony only uses hardcoded values in migrations.'
+        expires: 2027-03-16T00:00:00.000Z
+  SNYK-JS-DIFF-24169313:
+    - '*':
+        reason: 'No fixed version of diff is published. Vulnerability is in applyPatches(); ts-node only uses diff in its REPL, and mocha/sinon only use it to display test assertion failures.'
+        expires: 2027-03-16T00:00:00.000Z
+  SNYK-JS-URIJS-19963963:
+    - '*':
+        reason: 'uri-js is abandoned and has no fixed version. ajv@6 (via express-openapi, locked below 7) only uses it to resolve $id/$ref in our own OpenAPI schemas, and ajv-formats-draft2019 is only used in tests.'
+        expires: 2027-03-16T00:00:00.000Z

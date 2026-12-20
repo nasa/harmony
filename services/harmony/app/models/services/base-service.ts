@@ -12,11 +12,13 @@ import { RequestValidationError, ServerError } from '../../util/errors';
 import { getJobForDisplay, jobStatusCache } from '../../util/job';
 import { getRequestMetric } from '../../util/metrics';
 import { defaultObjectStore } from '../../util/object-store';
-import { getRequestRoot, getRequestUrl } from '../../util/url';
+import { computeRequestChecksum } from '../../util/request-checksum';
+import { getJobRequestUrl, getRequestRoot } from '../../util/url';
 import DataOperation from '../data-operation';
 import HarmonyRequest from '../harmony-request';
-import { Job, JobStatus, statesToDefaultMessages } from '../job';
+import { getIDForDuplicateJob, Job, JobStatus, statesToDefaultMessages } from '../job';
 import UserWork from '../user-work';
+import { getSeedAverageDurations } from '../user-work-history';
 import WorkItem from '../work-item';
 import { WorkItemStatus } from '../work-item-interface';
 import WorkflowStep from '../workflow-steps';
@@ -310,9 +312,28 @@ export default abstract class BaseService<ServiceParamType> {
   async invoke(req: HarmonyRequest, logger?: Logger): Promise<InvocationResult> {
     this.logger = logger;
     logger.info('Invoking service for operation', { operation: this.operation });
-    const job = this._createJob(getRequestUrl(req));
-    const labels = req.body.label;
-    job.labels = labels || [];
+
+    const requestChecksum = computeRequestChecksum(req, this.operation.outputFormat);
+    if (this._canReuseExistingJob()) {
+      const duplicateJobID = await getIDForDuplicateJob(
+        this.operation.user, requestChecksum, this.numInputGranules);
+      if (duplicateJobID) {
+        logger.info(
+          `Reusing existing job ${duplicateJobID} for duplicate request instead of starting a new one`,
+          {
+            duplicateJobID,
+            requestChecksum,
+            numInputGranules: this.numInputGranules,
+            duplicateRequest: true,
+          });
+        return { redirect: `/jobs/${duplicateJobID}`, headers: {} };
+      }
+    }
+
+    const labels = req.body.label || [];
+    const job = this._createJob(getJobRequestUrl(req, labels));
+    job.request_checksum = requestChecksum;
+    job.labels = labels;
 
     await this._createAndSaveWorkflow(job);
 
@@ -390,6 +411,17 @@ export default abstract class BaseService<ServiceParamType> {
    * @param _logger - the logger associated with the request
    */
   protected abstract _run(_logger: Logger): Promise<InvocationResult>;
+
+  /**
+   * Returns whether this request may be served by an existing identical job rather than starting
+   * a new one. Synchronous requests are excluded because their caller expects data back rather
+   * than a redirect to a job.
+   *
+   * @returns true if an existing job may be reused for this request
+   */
+  protected _canReuseExistingJob(): boolean {
+    return !this.isSynchronous && this.numInputGranules > env.dedupeThreshold;
+  }
 
   /**
    * Creates a new job object for this service's operation
@@ -634,6 +666,16 @@ export default abstract class BaseService<ServiceParamType> {
         if (this.isTurbo()) {
           for await (const step of workflowSteps) {
             await step.save(tx);
+          }
+          // Seed the average durations from the user's recent jobs so duration based fair
+          // queueing can classify the job before any of its own work items complete
+          const seeds = await getSeedAverageDurations(
+            tx, this.operation.user, userWorkEntries.map((uw) => uw.service_id),
+            env.userWorkDurationSeedLookbackDays);
+          for (const userWork of userWorkEntries) {
+            if (seeds[userWork.service_id] !== undefined) {
+              userWork.average_duration = seeds[userWork.service_id];
+            }
           }
           for await (const userWork of userWorkEntries) {
             await userWork.save(tx);

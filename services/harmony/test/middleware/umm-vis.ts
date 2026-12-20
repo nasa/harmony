@@ -1,6 +1,8 @@
 import { expect } from 'chai';
+import { SinonStub, stub } from 'sinon';
 
 import DataOperation from '../../app/models/data-operation';
+import * as cmr from '../../app/util/cmr';
 import { hookRangesetRequest } from '../helpers/ogc-api-coverages';
 import hookServersStartStop from '../helpers/servers';
 import StubService from '../helpers/stub-service';
@@ -53,6 +55,35 @@ describe('UMM-Vis', function () {
     it('the data operation does not include the collection visualizations', async function () {
       const operation = this.service.operation as DataOperation;
       expect(operation.sources[0].visualizations).to.be.undefined;
+    });
+  });
+
+  describe('When the CMR returns an error for the collection visualizations search', function () {
+    const cmrError = 'The mime type [application/vnd.nasa.cmr.umm_results+json] with version [1.1.0] is not supported for visualizations.';
+    let cmrPostBaseStub: SinonStub;
+    before(function () {
+      // make sure the visualizations aren't served from the cache
+      cmr.cmrCache.clear();
+      const originalCmrPostBase = cmr.cmrPostBase;
+      cmrPostBaseStub = stub(cmr, 'cmrPostBase').callsFake(async (context, path, ...rest) => {
+        if (path.startsWith('/search/visualizations')) {
+          return { status: 400, data: { errors: [cmrError] } } as unknown as cmr.CmrResponse;
+        }
+        return originalCmrPostBase(context, path, ...rest);
+      });
+    });
+    after(function () {
+      cmrPostBaseStub.restore();
+      cmr.cmrCache.clear();
+    });
+    hookRangesetRequest('1.0.0', collectionId, 'all', { query: {} });
+
+    it('returns the CMR error to the user instead of hanging', function () {
+      expect(this.res.status).to.equal(400);
+      expect(this.res.body).to.eql({
+        code: 'harmony.CmrError',
+        description: `Error: ${cmrError}`,
+      });
     });
   });
 });

@@ -687,7 +687,7 @@ describe('OGC API EDR - getEdrCube', function () {
         const body = JSON.parse(this.res.text);
         expect(body).to.eql({
           code: 'harmony.UnsupportedOperation',
-          description: 'Error: the requested combination of operations: reformatting to text/plain on C1233800302-EEDTEST is unsupported',
+          description: 'Error: the requested output format text/plain is not supported for C1233800302-EEDTEST',
         });
       });
     });
@@ -820,6 +820,19 @@ describe('OGC API EDR - getEdrCube', function () {
 
   describe('when the database catches fire during an asynchronous request', function () {
     const query = { 'parameter-name': variableName };
+
+    // This collection's granule count exceeds the dedupe threshold, which would otherwise cause
+    // the dedupe lookup itself to throw against the failing database. Disable deduplication so
+    // this test exercises the job-creation database failure path it's named for.
+    let originalDedupeThreshold: number;
+    before(function () {
+      originalDedupeThreshold = env.dedupeThreshold;
+      env.dedupeThreshold = Number.MAX_SAFE_INTEGER;
+    });
+    after(function () {
+      env.dedupeThreshold = originalDedupeThreshold;
+    });
+
     hookDatabaseFailure();
     StubService.hook({ params: { redirect: 'http://example.com' } });
     hookEdrRequest('cube', version, collection, { query });
@@ -1032,7 +1045,7 @@ describe('OGC API EDR - getEdrCube with a collection not configured for services
       const body = JSON.parse(this.res.text);
       expect(body).to.eql({
         code: 'harmony.UnsupportedOperation',
-        description: 'Error: the requested combination of operations: reformatting to image/png on C1243745256-EEDTEST is unsupported',
+        description: 'Error: the requested output format image/png is not supported for C1243745256-EEDTEST',
       });
     });
 

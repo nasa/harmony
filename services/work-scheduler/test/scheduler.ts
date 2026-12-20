@@ -3,6 +3,10 @@ import { describe, it } from 'mocha';
 import * as sinon from 'sinon';
 import { Logger } from 'winston';
 
+import {
+  durationBasedPolicy, FairQueueingPolicy, SchedulingContext, slotBasedPolicy,
+} from '../../harmony/app/backends/workflow-orchestration/fair-queueing-policy';
+import { fairShareFastLanePolicy } from '../../harmony/app/backends/workflow-orchestration/fair-share-fast-lane-policy';
 import * as workItemPolling from '../../harmony/app/backends/workflow-orchestration/work-item-polling';
 import * as userWorkModel from '../../harmony/app/models/user-work';
 import WorkItem from '../../harmony/app/models/work-item';
@@ -13,7 +17,7 @@ import * as queueFactory from '../../harmony/app/util/queue/queue-factory';
 import { MemoryQueue } from '../../harmony/test/helpers/memory-queue';
 import env from '../app/util/env';
 import * as k8s from '../app/util/k8s';
-import { calculateNumItemsToQueue, processSchedulerQueue } from '../app/workers/scheduler';
+import Scheduler, { calculateNumItemsToQueue, processSchedulerQueue } from '../app/workers/scheduler';
 
 describe('Scheduler Worker', async function () {
   const service = 'foo:latest';
@@ -132,6 +136,81 @@ describe('Scheduler Worker', async function () {
         expect(numMessages).to.equal(1);
       });
 
+      it('uses fair share fast lane fair queueing by default', async function () {
+        expect(getWorkItemsFromDatabaseStub.lastCall.args[3]).to.equal(fairShareFastLanePolicy);
+      });
+
+      it('passes the service pod count and fair queueing settings to getWorkItemsFromDatabase', async function () {
+        expect(getWorkItemsFromDatabaseStub.lastCall.args[4]).to.eql({
+          servicePodCount: 1,
+          slowWorkThresholdMs: env.slowWorkThresholdMs,
+          fastLaneReserveFraction: env.fastLaneReserveFraction,
+        });
+      });
+
+      describe('and duration based fair queueing is enabled', async function () {
+        let enableDurationBasedStub;
+        let fairQueueingPolicyStub;
+        beforeEach(async function () {
+          await schedulerQueue.purge();
+          await schedulerQueue.sendMessage(service);
+          serviceQueues = {};
+          serviceQueues[service] = new MemoryQueue();
+          // ENABLE_DURATION_BASED_FAIR_QUEUEING only applies when FAIR_QUEUEING_POLICY is slot-based
+          fairQueueingPolicyStub = sinon.stub(env, 'fairQueueingPolicy').get(() => 'slot-based');
+          enableDurationBasedStub = sinon.stub(env, 'enableDurationBasedFairQueueing').get(() => true);
+          await processSchedulerQueue(logger);
+        });
+        afterEach(async function () {
+          await schedulerQueue.purge();
+          serviceQueues = {};
+          enableDurationBasedStub.restore();
+          fairQueueingPolicyStub.restore();
+        });
+
+        it('uses duration based fair queueing', async function () {
+          expect(getWorkItemsFromDatabaseStub.lastCall.args[3]).to.equal(durationBasedPolicy);
+        });
+
+        it('passes the service pod count and fair queueing settings to getWorkItemsFromDatabase', async function () {
+          expect(getWorkItemsFromDatabaseStub.lastCall.args[4]).to.eql({
+            servicePodCount: 1,
+            slowWorkThresholdMs: env.slowWorkThresholdMs,
+            fastLaneReserveFraction: env.fastLaneReserveFraction,
+          });
+        });
+      });
+
+      ([['duration-based', durationBasedPolicy], ['fair-share-fast-lane', fairShareFastLanePolicy]] as const).forEach(([name, policy]) => {
+        describe(`and the fair queueing policy is ${name}`, async function () {
+          let fairQueueingPolicyStub;
+          let infoSpy: sinon.SinonSpy;
+          beforeEach(async function () {
+            await schedulerQueue.purge();
+            await schedulerQueue.sendMessage(service);
+            serviceQueues = {};
+            serviceQueues[service] = new MemoryQueue();
+            fairQueueingPolicyStub = sinon.stub(env, 'fairQueueingPolicy').get(() => name);
+            infoSpy = sinon.spy(logger, 'info');
+            await processSchedulerQueue(logger);
+          });
+          afterEach(async function () {
+            await schedulerQueue.purge();
+            serviceQueues = {};
+            fairQueueingPolicyStub.restore();
+            infoSpy.restore();
+          });
+
+          it(`uses ${name} fair queueing`, async function () {
+            expect(getWorkItemsFromDatabaseStub.lastCall.args[3]).to.equal(policy);
+          });
+
+          it(`says it used ${name} fair queueing`, async function () {
+            expect(infoSpy.calledWith(`Sent 1 work items to queue ${service} (${name} fair queueing)`)).to.be.true;
+          });
+        });
+      });
+
       describe('and the work item queue has few items on it', async function () {
         let maxWorkItemsStub;
         beforeEach(async function () {
@@ -208,6 +287,150 @@ describe('Scheduler Worker', async function () {
           const numMessages = await serviceQueues[service].getApproximateNumberOfMessages();
           expect(numMessages).to.equal(1);
         });
+      });
+
+      describe('and sending a work item to its queue fails', async function () {
+        let revertQueuedWorkItemsToReadyStub: sinon.SinonStub;
+        const workItems = [1, 2, 3].map((id) => ({ workItem: new WorkItem({ id, jobID: `job-${id}`, serviceID: service }) })) as workItemPolling.WorkItemData[];
+
+        beforeEach(async function () {
+          await schedulerQueue.purge();
+          await schedulerQueue.sendMessage(service);
+          serviceQueues = {};
+          serviceQueues[service] = new MemoryQueue();
+          getWorkItemsFromDatabaseStub.callsFake(async function () {
+            return workItems;
+          });
+          const realSendMessage = serviceQueues[service].sendMessage.bind(serviceQueues[service]);
+          sinon.stub(serviceQueues[service], 'sendMessage')
+            .onFirstCall().callsFake(realSendMessage)
+            .onSecondCall().rejects(new Error('SQS is unavailable'));
+          revertQueuedWorkItemsToReadyStub = sinon.stub(workItemPolling, 'revertQueuedWorkItemsToReady').resolves();
+          await processSchedulerQueue(logger);
+        });
+        afterEach(async function () {
+          await schedulerQueue.purge();
+          serviceQueues = {};
+          revertQueuedWorkItemsToReadyStub.restore();
+          getWorkItemsFromDatabaseStub.callsFake(async function () {
+            return [{ workItem: new WorkItem({ id: 1 }) }] as workItemPolling.WorkItemData[];
+          });
+        });
+
+        it('only queues the work items sent before the failure', async function () {
+          const numMessages = await serviceQueues[service].getApproximateNumberOfMessages();
+          expect(numMessages).to.equal(1);
+        });
+
+        it('reverts the failed item and the remaining unsent items', async function () {
+          expect(revertQueuedWorkItemsToReadyStub.calledOnce).to.be.true;
+          const revertedIds = revertQueuedWorkItemsToReadyStub.firstCall.args[0]
+            .map(({ workItem }) => workItem.id);
+          expect(revertedIds).to.deep.equal([2, 3]);
+        });
+      });
+
+      describe('and sending a work item fails, then reverting those items also fails', async function () {
+        let revertQueuedWorkItemsToReadyStub: sinon.SinonStub;
+        const workItems = [1, 2, 3].map((id) => ({ workItem: new WorkItem({ id, jobID: `job-${id}`, serviceID: service }) })) as workItemPolling.WorkItemData[];
+        let thrownError: Error;
+
+        beforeEach(async function () {
+          await schedulerQueue.purge();
+          await schedulerQueue.sendMessage(service);
+          serviceQueues = {};
+          serviceQueues[service] = new MemoryQueue();
+          getWorkItemsFromDatabaseStub.callsFake(async function () {
+            return workItems;
+          });
+          sinon.stub(serviceQueues[service], 'sendMessage').rejects(new Error('SQS is unavailable'));
+          revertQueuedWorkItemsToReadyStub = sinon.stub(workItemPolling, 'revertQueuedWorkItemsToReady')
+            .rejects(new Error('database is unavailable'));
+          try {
+            await processSchedulerQueue(logger);
+          } catch (e) {
+            thrownError = e;
+          }
+        });
+        afterEach(async function () {
+          await schedulerQueue.purge();
+          serviceQueues = {};
+          revertQueuedWorkItemsToReadyStub.restore();
+          getWorkItemsFromDatabaseStub.callsFake(async function () {
+            return [{ workItem: new WorkItem({ id: 1 }) }] as workItemPolling.WorkItemData[];
+          });
+        });
+
+        it('propagates the failure instead of silently continuing', async function () {
+          expect(thrownError?.message).to.equal('database is unavailable');
+        });
+
+        it('does not delete the scheduling request, so it can be retried', async function () {
+          // the message was already pulled off (invisible) by drainQueue, so check the
+          // underlying store rather than getApproximateNumberOfMessages (visible-only)
+          expect(schedulerQueue.messages.length).to.equal(1);
+        });
+      });
+    });
+  });
+
+  describe('Scheduler.start', function () {
+    let infoSpy: sinon.SinonSpy;
+    beforeEach(function () {
+      infoSpy = sinon.spy(logger, 'info');
+    });
+    afterEach(function () {
+      infoSpy.restore();
+    });
+
+    it('logs the fair queueing policy it uses', async function () {
+      await new Scheduler().start(false);
+      expect(infoSpy.calledWith('Starting scheduler with fair-share-fast-lane fair queueing '
+        + '(FAIR_QUEUEING_POLICY=fair-share-fast-lane, ENABLE_DURATION_BASED_FAIR_QUEUEING=false)')).to.be.true;
+    });
+
+    describe('when ENABLE_DURATION_BASED_FAIR_QUEUEING selects duration based fair queueing', function () {
+      let enableDurationBasedStub: sinon.SinonStub;
+      let fairQueueingPolicyStub: sinon.SinonStub;
+      beforeEach(function () {
+        // it only applies when FAIR_QUEUEING_POLICY is slot-based
+        fairQueueingPolicyStub = sinon.stub(env, 'fairQueueingPolicy').get(() => 'slot-based');
+        enableDurationBasedStub = sinon.stub(env, 'enableDurationBasedFairQueueing').get(() => true);
+      });
+      afterEach(function () {
+        enableDurationBasedStub.restore();
+        fairQueueingPolicyStub.restore();
+      });
+
+      it('logs the policy it selects, not just the settings', async function () {
+        await new Scheduler().start(false);
+        expect(infoSpy.calledWith('Starting scheduler with duration-based fair queueing (FAIR_QUEUEING_POLICY=slot-based, '
+          + 'ENABLE_DURATION_BASED_FAIR_QUEUEING=true)')).to.be.true;
+      });
+    });
+
+    describe('when fair share fast lane is selected with an invalid reserve', function () {
+      let fairQueueingPolicyStub: sinon.SinonStub;
+      let original: string | undefined;
+      beforeEach(function () {
+        fairQueueingPolicyStub = sinon.stub(env, 'fairQueueingPolicy').get(() => 'fair-share-fast-lane');
+        original = process.env.FAIR_SHARE_FAST_LANE_RESERVE_FRACTION;
+        process.env.FAIR_SHARE_FAST_LANE_RESERVE_FRACTION = '1.5';
+      });
+      afterEach(function () {
+        fairQueueingPolicyStub.restore();
+        if (original === undefined) delete process.env.FAIR_SHARE_FAST_LANE_RESERVE_FRACTION;
+        else process.env.FAIR_SHARE_FAST_LANE_RESERVE_FRACTION = original;
+      });
+
+      it('fails to start', async function () {
+        let error: Error;
+        try {
+          await new Scheduler().start(false);
+        } catch (e) {
+          error = e;
+        }
+        expect(error?.message).to.match(/FAIR_SHARE_FAST_LANE_RESERVE_FRACTION must be a fraction from 0 to 1/);
       });
     });
   });
@@ -356,6 +579,7 @@ describe('Scheduler Worker', async function () {
 describe('getWorkItemsFromDatabase', function () {
   const serviceID = 'foo:latest';
   const batchSize = 10;
+  const schedulingContext = { servicePodCount: 5, slowWorkThresholdMs: 600_000, fastLaneReserveFraction: 0.3 };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const fakeTx = {} as any;
   const sandbox = sinon.createSandbox();
@@ -380,9 +604,10 @@ describe('getWorkItemsFromDatabase', function () {
   describe('when user_work reports a ready job but no ready work items exist', function () {
     let result;
     beforeEach(async function () {
-      getNextJobIdsStub.resolves(['job-1']);
+      getNextJobIdsStub.resolves({ jobs: [{ jobId: 'job-1', isSlow: false }], availableSlowWorkSlots: batchSize });
       getNextWorkItemsStub.resolves([]); // out of sync -> else branch
-      result = await workItemPolling.getWorkItemsFromDatabase(serviceID, logger, batchSize);
+      result = await workItemPolling.getWorkItemsFromDatabase(
+        serviceID, logger, batchSize, slotBasedPolicy, schedulingContext);
     });
 
     it('calls setReadyCountToZero exactly once', function () {
@@ -406,9 +631,13 @@ describe('getWorkItemsFromDatabase', function () {
 
   describe('when ready work items exist', function () {
     beforeEach(async function () {
-      getNextJobIdsStub.resolves(['job-1']);
+      getNextJobIdsStub.resolves({ jobs: [{ jobId: 'job-1', isSlow: false }], availableSlowWorkSlots: batchSize });
       getNextWorkItemsStub.resolves([new WorkItem({ id: 1, jobID: 'job-1', serviceID })]);
-      await workItemPolling.getWorkItemsFromDatabase(serviceID, logger, batchSize);
+      await workItemPolling.getWorkItemsFromDatabase(serviceID, logger, batchSize, slotBasedPolicy, schedulingContext);
+    });
+
+    it('uses slot based job selection for the slot based policy', function () {
+      expect(getNextJobIdsStub.firstCall.args[4]).to.be.undefined;
     });
 
     it('does not call setReadyCountToZero', function () {
@@ -422,14 +651,17 @@ describe('getWorkItemsFromDatabase', function () {
 
   describe('with multiple jobs where only one is out of sync', function () {
     beforeEach(async function () {
-      getNextJobIdsStub.resolves(['job-ok', 'job-stale']);
+      getNextJobIdsStub.resolves({
+        jobs: [{ jobId: 'job-ok', isSlow: false }, { jobId: 'job-stale', isSlow: false }],
+        availableSlowWorkSlots: batchSize,
+      });
       getNextWorkItemsStub
         .withArgs(fakeTx, serviceID, 'job-ok', sinon.match.number)
         .resolves([new WorkItem({ id: 1, jobID: 'job-ok', serviceID })]);
       getNextWorkItemsStub
         .withArgs(fakeTx, serviceID, 'job-stale', sinon.match.number)
         .resolves([]);
-      await workItemPolling.getWorkItemsFromDatabase(serviceID, logger, batchSize);
+      await workItemPolling.getWorkItemsFromDatabase(serviceID, logger, batchSize, slotBasedPolicy, schedulingContext);
     });
 
     it('zeroes the ready count only for the stale job', function () {
@@ -440,6 +672,145 @@ describe('getWorkItemsFromDatabase', function () {
     it('increments counts only for the job with ready work', function () {
       expect(incrementRunningStub.calledOnce).to.be.true;
       expect(incrementRunningStub.firstCall.args[1]).to.equal('job-ok');
+    });
+  });
+
+  describe('when only some slow work slots are available', function () {
+    beforeEach(async function () {
+      getNextJobIdsStub.resolves({ jobs: [{ jobId: 'job-slow', isSlow: true }], availableSlowWorkSlots: 2 });
+      getNextWorkItemsStub.callsFake(async (_tx, _sid, jobID, workSize): Promise<WorkItem[]> => (
+        Array.from({ length: workSize }, (_v, i) => new WorkItem({ id: i, jobID, serviceID }))
+      ));
+      await workItemPolling.getWorkItemsFromDatabase(
+        serviceID, logger, batchSize, durationBasedPolicy, schedulingContext);
+    });
+
+    it('passes the duration based fair queueing options to getNextJobIds', function () {
+      expect(getNextJobIdsStub.firstCall.args[4]).to.eql(schedulingContext);
+    });
+
+    it('limits the work items requested for the slow job to the available slow work slots', function () {
+      expect(getNextWorkItemsStub.calledOnce).to.be.true;
+      expect(getNextWorkItemsStub.firstCall.args[3]).to.equal(2);
+    });
+  });
+
+  describe('when slow work slots run out partway through a batch', function () {
+    beforeEach(async function () {
+      getNextJobIdsStub.resolves({
+        jobs: [
+          { jobId: 'job-slow-1', isSlow: true },
+          { jobId: 'job-slow-2', isSlow: true },
+          { jobId: 'job-fast', isSlow: false },
+        ],
+        availableSlowWorkSlots: 1,
+      });
+      getNextWorkItemsStub.callsFake(async (_tx, _sid, jobID, workSize): Promise<WorkItem[]> => (
+        Array.from({ length: workSize }, (_v, i) => new WorkItem({ id: i, jobID, serviceID }))
+      ));
+      await workItemPolling.getWorkItemsFromDatabase(
+        serviceID, logger, batchSize, durationBasedPolicy, schedulingContext);
+    });
+
+    it('hands out only one slow work item in total across the slow jobs', function () {
+      const slowItemCount = getNextWorkItemsStub.getCalls()
+        .filter((c) => c.args[2].startsWith('job-slow'))
+        .reduce((total, c) => total + c.args[3], 0);
+      expect(slowItemCount).to.equal(1);
+    });
+
+    it('still hands out work for the fast job', function () {
+      const fastCalls = getNextWorkItemsStub.getCalls().filter((c) => c.args[2] === 'job-fast');
+      expect(fastCalls.length).to.equal(1);
+      expect(fastCalls[0].args[3]).to.be.greaterThan(0);
+    });
+  });
+
+  describe('with a different fair queueing policy', function () {
+    let result: workItemPolling.WorkItemData[];
+    let contexts: SchedulingContext[];
+    let taken: number[];
+
+    beforeEach(async function () {
+      contexts = [];
+      taken = [];
+      const policy: FairQueueingPolicy = {
+        name: 'test',
+        async scheduleWork(_tx, _serviceID, _batchSize, context, takeWorkItems): Promise<void> {
+          contexts.push(context);
+          taken.push(await takeWorkItems('job-b', 2));
+        },
+      };
+      getNextWorkItemsStub.resolves([
+        new WorkItem({ id: 1, jobID: 'job-b', serviceID }),
+        new WorkItem({ id: 2, jobID: 'job-b', serviceID }),
+      ]);
+      result = await workItemPolling.getWorkItemsFromDatabase(serviceID, logger, batchSize, policy, schedulingContext);
+    });
+
+    it('lets the policy choose which job to take work items from', function () {
+      expect(getNextJobIdsStub.called).to.be.false;
+      expect(getNextWorkItemsStub.calledOnceWith(fakeTx, serviceID, 'job-b', 2)).to.be.true;
+    });
+
+    it('passes the scheduling context and logger to the policy', function () {
+      expect(contexts[0]).to.eql({ ...schedulingContext, logger });
+    });
+
+    it('tells the policy how many work items it got', function () {
+      expect(taken).to.deep.equal([2]);
+    });
+
+    it('does the user_work bookkeeping for the policy', function () {
+      expect(incrementRunningStub.calledOnceWith(fakeTx, 'job-b', serviceID, 2)).to.be.true;
+    });
+
+    it('returns the work items the policy took', function () {
+      expect(result.map((w) => w.workItem.id)).to.deep.equal([1, 2]);
+    });
+  });
+
+  describe('with a fair queueing policy that asks for more work items than are ready', function () {
+    let taken: number[];
+
+    beforeEach(async function () {
+      taken = [];
+      const policy: FairQueueingPolicy = {
+        name: 'test',
+        async scheduleWork(_tx, _serviceID, _batchSize, _context, takeWorkItems): Promise<void> {
+          taken.push(await takeWorkItems('job-b', 2));
+        },
+      };
+      getNextWorkItemsStub.resolves([new WorkItem({ id: 1, jobID: 'job-b', serviceID })]);
+      await workItemPolling.getWorkItemsFromDatabase(serviceID, logger, batchSize, policy, schedulingContext);
+    });
+
+    it('tells the policy how many work items it actually got', function () {
+      expect(taken).to.deep.equal([1]);
+    });
+  });
+
+  describe('with a fair queueing policy that fails after taking work items', function () {
+    let result: workItemPolling.WorkItemData[];
+
+    beforeEach(async function () {
+      const policy: FairQueueingPolicy = {
+        name: 'test',
+        async scheduleWork(_tx, _serviceID, _batchSize, _context, takeWorkItems): Promise<void> {
+          await takeWorkItems('job-b', 1);
+          throw new Error('policy failed');
+        },
+      };
+      getNextWorkItemsStub.resolves([new WorkItem({ id: 1, jobID: 'job-b', serviceID })]);
+      result = await workItemPolling.getWorkItemsFromDatabase(serviceID, logger, batchSize, policy, schedulingContext);
+    });
+
+    it('took the work item before failing', function () {
+      expect(incrementRunningStub.calledOnce).to.be.true;
+    });
+
+    it('returns no work items, since the transaction rolled back', function () {
+      expect(result).to.deep.equal([]);
     });
   });
 });

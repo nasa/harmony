@@ -154,28 +154,22 @@ export async function readCatalogsItems(catalogUrls: string[]): Promise<StacItem
 }
 
 /**
- * Return the links to the data items from a STAC catalog. Note that for most of our
+ * Return the links to the data files of a single STAC item. Note that for most of our
  * services the data items are under item.assets.data, but for Giovanni the links are
  * under item.assets['Giovanni URL']. However to make it more general we return any link
  * for an asset that includes the 'data' role in its list of roles.
  *
- * @param catalogItems - a list of STAC catalog items
- * @returns a list of URLs pointing to data (may include s3/http/https URLs)
+ * OPeNDAP assets (role 'opendap') are excluded. OPeNDAP URLs are service endpoints rather than
+ * files - they do not respond to HEAD requests and their size (if any) duplicates the
+ * item's actual data file.
+ *
+ * @param item - a STAC item
+ * @returns a list of URLs pointing to the item's data files (may include s3/http/https URLs)
  */
-export function getCatalogLinks(catalogItems: StacItem[]): string[] {
-  const links = [];
-  for (const item of catalogItems) {
-    if (item.assets) {
-      for (const assetName in item.assets) {
-        const asset = item.assets[assetName];
-        if (assetName === 'data' || item.assets[assetName].roles?.includes('data')) {
-          if (asset.href) {
-            links.push(asset.href);
-          }
-        }
-      }
-    }
-  }
-
-  return links;
+export function getItemDataFileLinks(item: StacItem): string[] {
+  return Object.entries(item.assets || {})
+    .filter(([name, asset]) => (name === 'data' || asset.roles?.includes('data'))
+      && !asset.roles?.includes('opendap')
+      && asset.href)
+    .map(([_name, asset]) => asset.href);
 }

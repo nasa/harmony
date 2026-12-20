@@ -5,3 +5,15 @@ ignore:
     - '*':
         reason: 'Vulnerable uuid is pulled in transitively via @kubernetes/client-node@0.22.3 -> request -> uuid. Will fix in HARMONY-2343.'
         expires: 2026-06-13T00:00:00.000Z
+  SNYK-JS-KNEX-23786814:
+    - '*':
+        reason: 'No fixed version of knex is available. Vulnerability is in the Oracle dialect refreshMaterializedView(), which Harmony does not use.'
+        expires: 2027-03-16T00:00:00.000Z
+  SNYK-JS-KNEX-23786817:
+    - '*':
+        reason: 'No fixed version of knex is available. Vulnerability is in the MSSQL dialect schema compiler, which Harmony does not use.'
+        expires: 2027-03-16T00:00:00.000Z
+  SNYK-JS-KNEX-23786820:
+    - '*':
+        reason: 'No fixed version of knex is available. Vulnerability is in the schema builder enu() with untrusted enum values; Harmony only uses hardcoded values in migrations.'
+        expires: 2027-03-16T00:00:00.000Z

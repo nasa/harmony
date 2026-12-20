@@ -2,16 +2,28 @@ import * as fs from 'fs';
 import process from 'process';
 
 import cookieParser from 'cookie-parser';
-import express, { json, RequestHandler } from 'express';
+import express, { json, NextFunction, RequestHandler } from 'express';
 import asyncHandler from 'express-async-handler';
 import * as yaml from 'js-yaml';
 import swaggerUi from 'swagger-ui-express';
 
 import serviceInvoker from '../backends/service-invoker';
+import {
+  createAnalyticsQuery, deleteAnalyticsQueryHandler, getAnalyticsPage, getAnalyticsQuery, listAnalyticsQueries,
+  proxyAnalyticsApi, updateAnalyticsQuery,
+} from '../frontends/analytics';
+import {
+  createAnalyticsDashboard, deleteAnalyticsDashboardHandler, getAnalyticsDashboard, getAnalyticsDashboardsPage,
+  listAnalyticsDashboards, updateAnalyticsDashboard,
+} from '../frontends/analytics-dashboards';
 import { getCollectionCapabilitiesJson } from '../frontends/capabilities';
 import { cloudAccessJson, cloudAccessSh } from '../frontends/cloud-access';
 import { setLogLevel } from '../frontends/configuration';
 import { getDashboard } from '../frontends/dashboard';
+import {
+  getDashboardJobsByWorkItemStatus, getDashboardRunningJobs, getDashboardServiceDetails, getDashboardSummary,
+  getDashboardUserDetails, getDashboardUsers,
+} from '../frontends/dashboard-api';
 import docsPage, { getDefaultCollectionId } from '../frontends/docs/docs';
 import { getAdminHealth, getHealth } from '../frontends/health';
 import {
@@ -52,12 +64,13 @@ import extendDefault from '../middleware/extend';
 import { externalValidation } from '../middleware/external-validation';
 import handleJobIDParameter from '../middleware/job-id';
 import handleLabelParameter from '../middleware/label';
+import logoutLink from '../middleware/logout-link';
 import parameterValidation from '../middleware/parameter-validation';
 import { admin, core } from '../middleware/permission-groups';
 import validateRestrictedVariables from '../middleware/restricted-variables';
 import chooseService from '../middleware/service-selection';
 import shapefileConverter from '../middleware/shapefile-converter';
-import shapefileUpload from '../middleware/shapefile-upload';
+import shapefileUpload, { handleMulterErrors } from '../middleware/shapefile-upload';
 import { setUmmVisForCollections } from '../middleware/umm-vis';
 import HarmonyRequest, { addRequestContextToOperation } from '../models/harmony-request';
 import env from '../util/env';
@@ -81,7 +94,9 @@ export interface RouterConfig {
  * Given an Express.js middleware handler function, returns another
  * Express.js handler that wraps the input function with logging
  * information and ensures the logger accessed by the input function
- * describes the middleware that produced it.
+ * describes the middleware that produced it. Errors thrown (or rejected) by the input
+ * function are passed to `next` so they reach the error handler - Express 4 does not do
+ * this for async handlers, so without it the request would never get a response.
  *
  * @param fn - The middleware handler to wrap with logging
  * @returns The handler wrapped with logging information
@@ -93,9 +108,21 @@ function logged(fn: RequestHandler): RequestHandler {
     const child = logger.child({ component: scope });
     req.context.logger = child;
     const startTime = new Date().getTime();
+    let nextCalled = false;
+    const trackedNext: NextFunction = (err?) => {
+      nextCalled = true;
+      next(err);
+    };
     try {
       child.silly('Invoking middleware');
-      await fn(req, res, next);
+      await fn(req, res, trackedNext);
+    } catch (e) {
+      if (nextCalled || res.headersSent) {
+        // the request has already moved on, so passing the error along would handle it twice
+        child.error('Middleware failed after passing control on', { error: e });
+      } else {
+        next(e);
+      }
     } finally {
       const msTaken = new Date().getTime() - startTime;
       child.silly('Completed middleware', { durationMs: msTaken });
@@ -153,6 +180,20 @@ function collectionPrefix(path: string): RegExp {
   return result;
 }
 
+/**
+ * Returns an Express.js handler that serves the Swagger UI page for an OpenAPI document,
+ * including a logout link on the page when `res.locals.showLogoutLink` is set
+ *
+ * @param apiDoc - The OpenAPI document to render
+ * @returns The handler serving the Swagger UI page
+ */
+function swaggerUiPage(apiDoc: unknown): RequestHandler {
+  const analyticsJs = '/js/docs/analytics-tag.js';
+  const page = swaggerUi.setup(apiDoc, { customJs: analyticsJs });
+  const pageWithLogout = swaggerUi.setup(apiDoc, { customJs: [analyticsJs, '/js/docs/logout-link.js'] });
+  return (req, res, next): void => (res.locals.showLogoutLink ? pageWithLogout : page)(req, res, next);
+}
+
 const authorizedRoutes = [
   cmrCollectionReader.collectionRegex,
   '/admin*',
@@ -200,9 +241,14 @@ export default function router({ USE_EDL_CLIENT_APP = 'false' }: RouterConfig): 
   // Missing files under schemas not interpreted as service calls
   result.use('/schemas', (req, res, next) => next(new NotFoundError()));
 
-  // Handle multipart/form-data (used for shapefiles). Files will be uploaded to
-  // a bucket.
-  result.post(collectionPrefix('(ogc-api-coverages)'), asyncHandler(shapefileUpload()));
+  // Handle multipart/form-data for all OGC API Coverages POST requests, including those
+  // with a shapefile. Shapefiles will be uploaded to a bucket. Errors such as exceeding the
+  // form field and part limits are returned to the user as 400 errors.
+  result.post(
+    collectionPrefix('(ogc-api-coverages)'),
+    asyncHandler(shapefileUpload()),
+    handleMulterErrors,
+  );
 
   // CORS preflight requests should not use authorization so make sure to include prior
   // to authorization middleware
@@ -212,6 +258,8 @@ export default function router({ USE_EDL_CLIENT_APP = 'false' }: RouterConfig): 
   if (`${USE_EDL_CLIENT_APP}` !== 'false') {
     result.use(logged(earthdataLoginTokenAuthorizer(authorizedRoutes, optionalAuthRoutes)));
     result.use(logged(earthdataLoginOauthAuthorizer(authorizedRoutes)));
+    // Only offered when using the EDL client app, since that is what handles /oauth2/logout
+    result.use(logoutLink);
   } else {
     result.use(logged(earthdataLoginSkipped));
   }
@@ -267,20 +315,20 @@ export default function router({ USE_EDL_CLIENT_APP = 'false' }: RouterConfig): 
     ogcCoverageApi.openApiContent.replace('no-default-cmr-collection', defaultCollectionId));
   const edrApiDoc = yaml.load(
     ogcEdrApi.openApiContent.replace('no-default-cmr-collection', defaultCollectionId));
-  result.use('/docs/api', swaggerUi.serveFiles(coverageApiDoc), swaggerUi.setup(coverageApiDoc, { customJs: '/js/docs/analytics-tag.js' }));
-  result.use('/docs/edr-api', swaggerUi.serveFiles(edrApiDoc), swaggerUi.setup(edrApiDoc, { customJs: '/js/docs/analytics-tag.js' }));
+  result.use('/docs/api', swaggerUi.serveFiles(coverageApiDoc), swaggerUiPage(coverageApiDoc));
+  result.use('/docs/edr-api', swaggerUi.serveFiles(edrApiDoc), swaggerUiPage(edrApiDoc));
 
   const capabilitiesApiPath = 'app/schemas/collection-capabilities/collection-capabilities-openapi.yml';
   const capabilitiesApiContent = fs.readFileSync(capabilitiesApiPath, 'utf-8');
   const capabilitiesApiDoc = yaml.load(
     capabilitiesApiContent.replace('no-default-cmr-collection', defaultCollectionId));
-  result.use('/docs/capabilities-api', swaggerUi.serveFiles(capabilitiesApiDoc), swaggerUi.setup(capabilitiesApiDoc, { customJs: '/js/docs/analytics-tag.js' }));
+  result.use('/docs/capabilities-api', swaggerUi.serveFiles(capabilitiesApiDoc), swaggerUiPage(capabilitiesApiDoc));
 
   result.get(collectionPrefix('wms'), asyncHandler(service(serviceInvoker)));
   result.get(/^.*?\/ogc-api-coverages\/.*?\/collections\/.*?\/coverage\/rangeset\/?$/, asyncHandler(service(serviceInvoker)));
   result.post(/^.*?\/ogc-api-coverages\/.*?\/collections\/.*?\/coverage\/rangeset\/?$/, asyncHandler(service(serviceInvoker)));
-  result.get(/^\/ogc-api-edr\/.*?\/collections\/.*?\/(cube|area|position|trajectory)\/?$/, asyncHandler(service(serviceInvoker)));
-  result.post(/^\/ogc-api-edr\/.*?\/collections\/.*?\/(cube|area|position|trajectory)\/?$/, asyncHandler(service(serviceInvoker)));
+  result.get(/^\/ogc-api-edr\/.*?\/collections\/.*?\/(cube|area|position|radius|trajectory)\/?$/, asyncHandler(service(serviceInvoker)));
+  result.post(/^\/ogc-api-edr\/.*?\/collections\/.*?\/(cube|area|position|radius|trajectory)\/?$/, asyncHandler(service(serviceInvoker)));
 
   result.get('/jobs', asyncHandler(getJobsListing));
   result.get('/jobs/:jobID', asyncHandler(getJobStatus));
@@ -325,6 +373,31 @@ export default function router({ USE_EDL_CLIENT_APP = 'false' }: RouterConfig): 
   result.get('/admin/request-metrics', asyncHandler(getRequestMetrics));
   result.get('/admin/retry-stats', asyncHandler(getRetryStatistics));
   result.get('/admin/dashboard', asyncHandler(getDashboard));
+  result.get('/admin/dashboard/api/summary', asyncHandler(getDashboardSummary));
+  // service names that aren't configured are their image, which can contain slashes
+  result.get('/admin/dashboard/api/services/:name(*)', asyncHandler(getDashboardServiceDetails));
+  result.get('/admin/dashboard/api/users', asyncHandler(getDashboardUsers));
+  result.get('/admin/dashboard/api/users/:name', asyncHandler(getDashboardUserDetails));
+  result.get('/admin/dashboard/api/jobs/running', asyncHandler(getDashboardRunningJobs));
+  result.get('/admin/dashboard/api/jobs/by-work-item-status', asyncHandler(getDashboardJobsByWorkItemStatus));
+
+  // Read-only SQL against the Iceberg analytics tables (admins only, like every /admin route)
+  result.get('/admin/analytics', asyncHandler(getAnalyticsPage));
+  result.get('/admin/analytics/dashboards', asyncHandler(getAnalyticsDashboardsPage));
+  // Dashboards (before the proxy, whose :endpoint would match "dashboards")
+  result.get('/admin/analytics/api/dashboards', asyncHandler(listAnalyticsDashboards));
+  result.post('/admin/analytics/api/dashboards', json({ limit: '256kb' }), asyncHandler(createAnalyticsDashboard));
+  result.get('/admin/analytics/api/dashboards/:id', asyncHandler(getAnalyticsDashboard));
+  result.put('/admin/analytics/api/dashboards/:id', json({ limit: '256kb' }), asyncHandler(updateAnalyticsDashboard));
+  result.delete('/admin/analytics/api/dashboards/:id', asyncHandler(deleteAnalyticsDashboardHandler));
+  // Saved queries (before the proxy, whose :endpoint would match "queries")
+  result.get('/admin/analytics/api/queries', asyncHandler(listAnalyticsQueries));
+  result.post('/admin/analytics/api/queries', json({ limit: '256kb' }), asyncHandler(createAnalyticsQuery));
+  result.get('/admin/analytics/api/queries/:id', asyncHandler(getAnalyticsQuery));
+  result.put('/admin/analytics/api/queries/:id', json({ limit: '256kb' }), asyncHandler(updateAnalyticsQuery));
+  result.delete('/admin/analytics/api/queries/:id', asyncHandler(deleteAnalyticsQueryHandler));
+  result.get('/admin/analytics/api/:endpoint', asyncHandler(proxyAnalyticsApi));
+  result.post('/admin/analytics/api/:endpoint', json({ limit: '256kb' }), asyncHandler(proxyAnalyticsApi));
 
   result.get('/workflow-ui', asyncHandler(getJobs));
   result.get('/workflow-ui/:jobID', asyncHandler(getJob));
