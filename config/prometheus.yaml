@@ -100,13 +100,13 @@ data:
         annotations:
           summary: "A namespace has more than $PROMETHEUS_PROBLEM_POD_COUNT_THRESHOLD Pending/CrashLoopBackOff pods. This alert is name-agnostic (aggregated by namespace) so pod churn/recreation does not reset it."
       - alert: KubernetesContainerOOMKilled
-        expr: sum by (namespace) (increase(kube_pod_container_status_restarts_total[5m]) > 0 and on (namespace, pod, container) kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1) > 0
+        expr: max by (namespace, pod, container) (increase(kube_pod_container_status_restarts_total[5m]) > 0 and on (namespace, pod, container) kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1) > 0
         for: $PROMETHEUS_OOMKILLED_WAIT_FOR
         labels:
           environment: $CLIENT_ID
           severity: critical
         annotations:
-          summary: "A container was terminated due to running out of memory (OOMKilled)."
+          summary: "Container {{ .Labels.container }} in pod {{ .Labels.namespace }}/{{ .Labels.pod }} was terminated due to running out of memory (OOMKilled)."
   prometheus.yml: |
     global:
       scrape_interval:     15s
