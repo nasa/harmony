@@ -19,6 +19,7 @@ data:
             alertname: KubernetesContainerOOMKilled
           receiver: default
           group_wait: 30s
+          group_interval: 30s
     receivers:
       - name: 'default'
         sns_configs:

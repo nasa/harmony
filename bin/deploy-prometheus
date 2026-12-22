@@ -48,6 +48,13 @@ fi
 # Force prometheus to restart to ensure configuration changes are always applied immediately
 kubectl -n monitoring rollout restart deployment prometheus
 
+# The alert-manager ConfigMap is mounted as a volume with no reload flag or config checksum, so
+# alertmanager won't pick up changes until its pod restarts. Only restart it when it was actually
+# deployed above (non-development environments).
+if [ "$NODE_ENV" != "development" ]; then
+    kubectl -n monitoring rollout restart deployment alertmanager
+fi
+
 # Deploy kube-state-metrics service to support monitoring
 echo "deploying kube-state-metrics service"
 kubectl apply -f ./config/kube-state-metrics
