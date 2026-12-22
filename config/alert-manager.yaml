@@ -15,6 +15,11 @@ data:
       group_interval: 10m
       repeat_interval: 168h
       routes:
+        - match:
+            alertname: KubernetesContainerOOMKilled
+          receiver: default
+          group_wait: 30s
+          group_interval: 30s
     receivers:
       - name: 'default'
         sns_configs:
