@@ -399,6 +399,68 @@ describe('Service Runner', function () {
         expect((workItem.operation as any).subset.shape.href).equals('file:///tmp/shapefile.json');
       });
     });
+
+    describe('when the exec connection to the worker container is rejected', async function () {
+      const invocArgs = env.invocationArgs;
+      const workItem = new WorkItem({
+        jobID: '123',
+        serviceID: 'abc',
+        workflowStepIndex: 1,
+        operation: { requestID: 'foo' },
+        id: 1,
+      });
+      let execStub: sinon.SinonStub;
+      let result: serviceRunner.ServiceResponse;
+      let logEntries: { message?: string }[];
+      before(async function () {
+        env.invocationArgs = 'abc\n123';
+        // mirrors the `ws` ErrorEvent the k8s client rejects with, which serializes to {}
+        const errorEvent = Object.create({ get message(): string { return 'Unexpected server response: 400'; } });
+        execStub = sinon.stub(k8s.Exec.prototype, 'exec').rejects(errorEvent);
+        const { getTestLogs, testLogger } = createLoggerForTest(true);
+        result = await serviceRunner.runServiceFromPull(workItem, testLogger);
+        logEntries = getTestLogs().trim().split('\n').map((line) => JSON.parse(line));
+      });
+
+      after(function () {
+        execStub.restore();
+        env.invocationArgs = invocArgs;
+      });
+
+      it('returns an error message', function () {
+        expect(result.error).to.equal('The harmonyservices/query-cmr:stable service failed.');
+      });
+
+      it('logs the underlying error message', function () {
+        const messages = logEntries.map((entry) => entry.message);
+        expect(messages).to.include('Kubernetes client exec caught exception: Unexpected server response: 400');
+      });
+
+      it('does not write log entries without a message', function () {
+        expect(logEntries.filter((entry) => !entry.message)).to.eql([]);
+      });
+    });
+  });
+
+  describe('getErrorMessage', function () {
+    it('returns the message of an Error', function () {
+      expect(serviceRunner.getErrorMessage(new Error('boom'))).to.equal('boom');
+    });
+
+    it('returns the message of a websocket ErrorEvent whose fields are not enumerable', function () {
+      // mirrors the `ws` ErrorEvent the k8s client rejects with, which serializes to {}
+      const errorEvent = Object.create({ get message(): string { return 'Unexpected server response: 400'; } });
+      expect(JSON.stringify(errorEvent)).to.equal('{}');
+      expect(serviceRunner.getErrorMessage(errorEvent)).to.equal('Unexpected server response: 400');
+    });
+
+    it('returns the message of a wrapped error', function () {
+      expect(serviceRunner.getErrorMessage({ error: new Error('connect ECONNREFUSED') })).to.equal('connect ECONNREFUSED');
+    });
+
+    it('stringifies anything else', function () {
+      expect(serviceRunner.getErrorMessage('oops')).to.equal('oops');
+    });
   });
 
   describe('LogStream', function () {
