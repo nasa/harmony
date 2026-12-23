@@ -781,8 +781,13 @@ export async function getWorkItemLogs(
     if (!isAdminOrLogViewer) {
       throw new ForbiddenError();
     }
-    const logs = await objectStoreForProtocol('s3')
-      .getObjectJson(getItemLogsLocation({ id: parseInt(id), jobID }));
+    const objectStore = objectStoreForProtocol('s3');
+    const logsLocation = getItemLogsLocation({ id: parseInt(id), jobID });
+    // The logs are only written once a work item attempt finishes
+    if (!await objectStore.objectExists(logsLocation)) {
+      throw new NotFoundError(`Logs for work item ${id} are not available`);
+    }
+    const logs = await objectStore.getObjectJson(logsLocation);
     res.json(logs);
   } catch (e) {
     req.context.logger.error(e);
