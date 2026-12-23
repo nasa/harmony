@@ -46,6 +46,18 @@ const OOM_EXIT_CODE = '137';
 const MAX_INLINE_OPERATION_SIZE = 100000;
 
 /**
+ * Get a human readable message from an error thrown by the k8s client. Websocket connection
+ * failures are rejected with a `ws` ErrorEvent whose fields are not enumerable, so logging the
+ * error object directly results in an empty log entry.
+ *
+ * @param e - the error
+ * @returns the error message
+ */
+export function getErrorMessage(e): string {
+  return e?.message || e?.error?.message || String(e);
+}
+
+/**
  * A writable stream that is passed to the k8s exec call for the worker container.
  * Captures, logs and stores the logs of the worker container's execution.
  */
@@ -396,15 +408,13 @@ export async function runServiceFromPull(
               }
             } catch (e) {
               clearTimeout(timeout);
-              workItemLogger.error('Caught exception while executing work:');
-              workItemLogger.error(e);
+              workItemLogger.error(`Caught exception while executing work: ${getErrorMessage(e)}`, { stack: e?.stack });
               resolve({ error, errorLevel: 'error' });
             }
           },
         ).catch((e) => {
           clearTimeout(timeout);
-          workItemLogger.error('Kubernetes client exec caught exception:');
-          workItemLogger.error(e);
+          workItemLogger.error(`Kubernetes client exec caught exception: ${getErrorMessage(e)}`, { stack: e?.stack });
           resolve({ error, errorLevel: 'error' });
         });
       });
@@ -427,8 +437,7 @@ export async function runServiceFromPull(
     };
 
   } catch (e) {
-    workItemLogger.error('runServiceFromPull caught exception:');
-    workItemLogger.error(e);
+    workItemLogger.error(`runServiceFromPull caught exception: ${getErrorMessage(e)}`, { stack: e?.stack });
     return { error: 'The service failed.' };
   }
 }
