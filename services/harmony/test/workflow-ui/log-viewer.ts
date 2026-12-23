@@ -63,6 +63,7 @@ describe('Workflow UI directly accessing log files', function () {
     // First save the jobs so that they have IDs
     hookTransaction();
     let getObjectJsonStub;
+    let objectExistsStub;
     before(async function () {
       await targetJob.save(this.trx);
       await item1.save(this.trx);
@@ -71,10 +72,12 @@ describe('Workflow UI directly accessing log files', function () {
 
       // Mock out the calls to S3 to just return arbitrary JSON for the logs
       getObjectJsonStub = sinon.stub(FileStore.prototype, 'getObjectJson').resolves({ foo: 'bar' });
+      objectExistsStub = sinon.stub(FileStore.prototype, 'objectExists').resolves(true);
     });
 
     after(async function () {
       if (getObjectJsonStub.restore) getObjectJsonStub.restore();
+      if (objectExistsStub.restore) objectExistsStub.restore();
     });
 
     describe('when requesting the logs as the user that owns the job, (but is not a log viewer)', function () {
@@ -98,6 +101,22 @@ describe('Workflow UI directly accessing log files', function () {
       hookWorkflowUILogs({ jobID: targetJob.jobID, id: 1, username: 'log-viewer-not-bo' });
       it('returns a 200 status code', function () {
         expect(this.res.statusCode).to.equal(200);
+      });
+    });
+
+    describe('when requesting logs that have not been written yet', async function () {
+      before(function () {
+        objectExistsStub.resolves(false);
+      });
+      after(function () {
+        objectExistsStub.resolves(true);
+      });
+      hookWorkflowUILogs({ jobID: targetJob.jobID, id: 1, username: 'adam' });
+      it('returns a 404 status code', function () {
+        expect(this.res.statusCode).to.equal(404);
+      });
+      it('returns a message indicating the logs are not available', function () {
+        expect(this.res.text).to.include('Logs for work item 1 are not available');
       });
     });
   });
